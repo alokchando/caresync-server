@@ -73,6 +73,7 @@ export async function seedAdmin(db?: Db): Promise<SeedAdminResult> {
       bio: "",
       phone: "",
       avatarUrl: "",
+      clinic: "",
       createdAt: now,
       updatedAt: now,
     });

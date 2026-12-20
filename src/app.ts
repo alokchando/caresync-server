@@ -7,6 +7,7 @@ import { adminDoctorsRouter } from "./routes/admin-doctors.js";
 import { authRouter } from "./routes/auth.js";
 import { doctorsRouter } from "./routes/doctors.js";
 import { healthRouter } from "./routes/health.js";
+import { slotsRouter } from "./routes/slots.js";
 
 export const app = express();
 
@@ -73,6 +74,7 @@ if (!isProduction) {
 app.use("/api/health", healthRouter);
 app.use("/api/doctors", doctorsRouter);
 app.use("/api/admin/doctors", adminDoctorsRouter);
+app.use("/api/slots", slotsRouter);
 
 app.use((_req, res) => {
   res.status(404).json({

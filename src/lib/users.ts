@@ -13,6 +13,8 @@ export interface PublicUser {
   bio: string;
   phone: string;
   avatarUrl: string;
+  /** Clinic name for operators; injected into slots they create. */
+  clinic: string;
   createdAt: Date | null;
   updatedAt: Date | null;
 }
@@ -23,6 +25,7 @@ export interface ProfileUpdate {
   bio?: string;
   phone?: string;
   avatarUrl?: string;
+  clinic?: string;
 }
 
 const OBJECT_ID_PATTERN = /^[a-f0-9]{24}$/i;
@@ -70,6 +73,7 @@ export function toPublicUser(raw: Record<string, unknown>): PublicUser {
     bio: asString(raw.bio),
     phone: asString(raw.phone),
     avatarUrl: asString(raw.avatarUrl),
+    clinic: asString(raw.clinic),
     createdAt: asDate(raw.createdAt),
     updatedAt: asDate(raw.updatedAt),
   };

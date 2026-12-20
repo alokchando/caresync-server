@@ -1,6 +1,7 @@
 import { ObjectId, type Db, type Filter, type Sort, type WithId } from "mongodb";
 import { getDb } from "../db/mongo.js";
 import { HttpError } from "../lib/http-error.js";
+import { escapeRegex } from "../lib/regex.js";
 import { parseObjectId } from "../lib/users.js";
 
 export const DOCTORS_COLLECTION = "doctors";
@@ -143,11 +144,6 @@ const REQUIRED_ON_CREATE = ["department", "specialization", "fee", "location"] a
 async function collection(db?: Db) {
   const database = db ?? (await getDb());
   return database.collection<DoctorDocument>(DOCTORS_COLLECTION);
-}
-
-/** Escape user input so `q`/`location` are matched literally inside RegExp. */
-export function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 /** Idempotent index creation; call on boot (and from scripts/tests). */

@@ -32,10 +32,11 @@ const profileUpdateSchema = z
     bio: z.string().trim().max(500, "Bio must be at most 500 characters").optional(),
     phone: optionalPhone.optional(),
     avatarUrl: optionalAvatarUrl.optional(),
+    clinic: z.string().trim().max(120, "Clinic must be at most 120 characters").optional(),
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, {
-    message: "Provide at least one field to update: name, bio, phone or avatarUrl",
+    message: "Provide at least one field to update: name, bio, phone, avatarUrl or clinic",
   });
 
 /**
@@ -72,6 +73,7 @@ authRouter.patch(
       if (parsed.data.bio !== undefined) updates.bio = parsed.data.bio;
       if (parsed.data.phone !== undefined) updates.phone = parsed.data.phone;
       if (parsed.data.avatarUrl !== undefined) updates.avatarUrl = parsed.data.avatarUrl;
+      if (parsed.data.clinic !== undefined) updates.clinic = parsed.data.clinic;
 
       const updated = await updateUserProfile(userId, updates);
       if (!updated) {

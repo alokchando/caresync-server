@@ -106,6 +106,13 @@ export const auth = betterAuth({
         defaultValue: "",
         input: false,
       },
+      // Operator's clinic name; injected into slots they create.
+      clinic: {
+        type: "string",
+        required: false,
+        defaultValue: "",
+        input: false,
+      },
     },
   },
 

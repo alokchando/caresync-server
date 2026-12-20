@@ -4,6 +4,7 @@ import { closeDb, connectDb } from "./db/mongo.js";
 import { seedAdmin } from "./db/seed-admin.js";
 import { googleOAuthEnabled } from "./lib/auth.js";
 import { ensureDoctorIndexes } from "./services/doctors.js";
+import { ensureSlotIndexes } from "./services/slots.js";
 
 async function bootstrap(): Promise<void> {
   // A failed initial connection must not stop the HTTP server: `/api/health`
@@ -22,6 +23,7 @@ async function bootstrap(): Promise<void> {
     );
 
     await ensureDoctorIndexes();
+    await ensureSlotIndexes();
   } catch (error) {
     console.error(
       "[startup] database unavailable, skipping admin seed/indexes:",

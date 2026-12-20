@@ -26,7 +26,7 @@
 ### Layout
 ```
 src/
-  index.ts                 # bootstrap: connect DB, seed admin, doctor indexes, listen, graceful shutdown
+  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot indexes, listen, graceful shutdown
   app.ts                   # Express app: CORS, Better Auth handler, body parsers, routes, 404 + errors
   config/env.ts            # Zod-validated environment contract (fail fast on boot)
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
@@ -38,13 +38,17 @@ src/
   lib/roles.ts             # ROLES, Role, DEFAULT_ROLE ("user"), toRole
   lib/http-error.ts        # HttpError(status, code, message, details?) rendered by the app error handler
   lib/validation.ts        # sendValidationError → 400 VALIDATION_ERROR { message, details[] }
+  lib/regex.ts             # escapeRegex (literal matching for user input in MongoDB $regex)
   middleware/auth.ts       # getSession, resolveAuth, requireAuth (401), requireRole (403); session cookie / bearer token / JWT
   services/doctors.ts      # doctors collection: constants, indexes, upsert, listing/filter builder, admin moderation ops, DTOs
+  services/slots.ts        # slots collection: indexes, create/update/delete with overlap checks, listing/filter, DTOs
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
   routes/doctors.schemas.ts# Zod schemas for doctor profile, list query, admin moderation bodies
   routes/admin-doctors.ts  # GET /api/admin/doctors, PATCH verify/approve/reject/badge/suspend
+  routes/slots.ts          # GET /api/slots, POST /api/slots, PATCH|DELETE /api/slots/:id
+  routes/slots.schemas.ts  # Zod schemas for slot create/update bodies and list query
   routes/health.ts         # GET /api/health
 ```
 
@@ -117,14 +121,16 @@ Always returns `200` so the client can distinguish "API down" from "API up, DB d
 Registered under `/api/auth` **before** Better Auth's catch-all handler; `PATCH /profile` parses its own JSON body so Better Auth keeps raw streams.
 
 - `PublicUser` (response DTO for `req.user`, `/me`, `/profile`):
-  `{ id, name, email, emailVerified, image, role, bio, phone, avatarUrl, createdAt, updatedAt }` — never exposes password hashes or internal account data.
-- `bio`, `phone`, `avatarUrl` are Better Auth user `additionalFields` (`input: false`, defaults `""`) written only through the validated profile route.
+  `{ id, name, email, emailVerified, image, role, bio, phone, avatarUrl, clinic, createdAt, updatedAt }` — never exposes password hashes or internal account data.
+- `bio`, `phone`, `avatarUrl`, `clinic` are Better Auth user `additionalFields` (`input: false`, defaults `""`) written only through the validated profile route.
+- `clinic` is the operator's clinic name; it is copied into every slot the operator creates (required before creating slots).
 - `GET /api/auth/me` → `200 { user }`; `401 UNAUTHORIZED` when not signed in.
 - `PATCH /api/auth/profile` — all fields optional, at least one required, unknown keys rejected (`.strict()`), `$set` only the provided keys + `updatedAt`:
   - `name`: string, trimmed, 2–80 chars
   - `bio`: string, trimmed, 0–500 chars (`""` clears)
   - `phone`: `""` to clear, or `+?` then 7–20 digits/spaces/`-`/`()` 
   - `avatarUrl`: `""` to clear, or valid URL ≤ 2048 chars
+  - `clinic`: string, trimmed, 0–120 chars (`""` clears); used as the clinic for slots the operator creates
   - Errors: `400 { error: { code: "VALIDATION_ERROR", message, details: [{ path, message }] } }`, `400 INVALID_JSON` for malformed JSON, `404 USER_NOT_FOUND` if the user row is gone.
 
 ### Doctors directory (`src/services/doctors.ts`, `src/routes/doctors.ts`, `src/routes/admin-doctors.ts`)
@@ -177,8 +183,44 @@ Collection: `doctors` (one document per doctor account, unique `userId`). Indexe
 - `PATCH /api/admin/doctors/:id/suspend` — body `{ suspended: boolean, reason? }` (3-300 chars). Suspend sets `suspended: true`, `suspensionReason`, `suspendedAt` (hides from public list/detail; keeps verification); reinstate clears them. → `{ doctor }`.
 - Errors: `400 INVALID_ID` (malformed ObjectId), `400 VALIDATION_ERROR`, `404 DOCTOR_NOT_FOUND`, `409 DOCTOR_NOT_VERIFIED`.
 
+### Slots (`src/services/slots.ts`, `src/routes/slots.ts`, `src/routes/slots.schemas.ts`)
+Collection: `slots` (one document per consultation window offered by a doctor at their clinic). Indexes (created at boot via `ensureSlotIndexes()`): `slot_doctor_schedule_idx` (`doctorId, date, startTime, endTime`), `slot_datetime_idx` (`date, startTime`), `slot_created_idx` (`createdAt: -1`).
+
+**Document**
+```
+{
+  _id, doctorId (ObjectId -> operator user), doctorName, clinic,
+  date: "YYYY-MM-DD" (real calendar date), startTime, endTime: "HH:mm" (24h),
+  isBooked: boolean (default false),
+  createdAt, updatedAt
+}
+```
+- `SlotPublic` DTO: `id, doctorId, doctorName, clinic, date, startTime, endTime, isBooked, createdAt, updatedAt`.
+- Times are zero-padded 24-hour `HH:mm` strings, so ordering is lexicographic and independent of server timezone.
+- Intervals are half-open `[startTime, endTime)`: two slots for the same doctor on the same `date` overlap iff `existing.startTime < new.endTime && existing.endTime > new.startTime`. Adjacent slots (`09:00-09:30` and `09:30-10:00`) are allowed; the same range for a different doctor or a different date is allowed.
+- **Identity injection**: `doctorId` (`req.user.id`), `doctorName` (`req.user.name`) and `clinic` (`req.user.clinic`) always come from the session. Request bodies are non-strict Zod schemas, so any `doctorId`/`doctorName`/`clinic`/`isBooked` sent by the client is stripped.
+- **Clinic requirement**: creating a slot requires a non-empty profile `clinic` (set via `PATCH /api/auth/profile`), else `400 CLINIC_REQUIRED`.
+- **Ownership**: operators may `PATCH`/`DELETE` only their own slots (`slot.doctorId` equals the caller's id); admins may manage any slot. Foreign slot → `403 FORBIDDEN` (`"You can only manage your own slots"`).
+- **Booked slots** (`isBooked: true`, reserved for the future booking flow) cannot be modified or deleted → `409 SLOT_BOOKED` (checked after ownership).
+- **Overlap enforcement**: checked before insert/update via the schedule index. There is no multi-document transaction on this deployment (standalone MongoDB), so a check-then-write race between two concurrent requests is possible; the unique constraint is intentionally not used because the interval rule cannot be expressed as a unique index. The same overlap query is run on update with `_id: { $ne: slotId }` so a slot never conflicts with itself.
+- **Error codes**: `400 VALIDATION_ERROR` (bad date/time, `endTime <= startTime`, empty PATCH), `400 INVALID_ID` (malformed slot id or `doctorId`), `400 CLINIC_REQUIRED`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 SLOT_NOT_FOUND`, `409 SLOT_OVERLAP` (message includes the conflicting `startTime-endTime`), `409 SLOT_BOOKED`.
+
+**Endpoints**
+- `POST /api/slots` — `requireRole("operator", "admin")`; body `{ date, startTime, endTime }` → `201 { slot: SlotPublic }`. Rejects `endTime <= startTime` and any overlapping existing slot for the same doctor/date with `409 SLOT_OVERLAP`.
+- `PATCH /api/slots/:id` — `requireRole("operator", "admin")`; body any subset of `{ date, startTime, endTime }` (at least one) → `200 { slot }`. The merged `(date, startTime, endTime)` is re-validated (`endTime > startTime`) and overlap-checked against the doctor's other slots → `409 SLOT_OVERLAP` on conflict. Spoofed non-scheduling fields are stripped.
+- `DELETE /api/slots/:id` — `requireRole("operator", "admin")` → `200 { deleted: true, id }`; booked slots → `409 SLOT_BOOKED`; own/any per ownership rule.
+- `GET /api/slots` — public; returns `{ data: SlotPublic[], meta: { total, page, limit, totalPages, hasNextPage, hasPreviousPage } }` where `total` is the count for the whole filter (before `.skip()`/`.limit()`).
+  - Filters (all ANDed; blank params treated as omitted):
+    - `doctorId` — 24-hex ObjectId; non-hex → `400 VALIDATION_ERROR`
+    - `date` — single valid calendar date; mutually exclusive with `fromDate`/`toDate`
+    - `fromDate` / `toDate` — inclusive date range (`$gte` / `$lte`); `fromDate <= toDate`
+    - `clinic` — case-insensitive substring match (`$regex`, escaped via `escapeRegex`)
+    - `isBooked` — `true | false`
+  - `sort`: `date_time_asc` (default; `date, startTime, _id`), `date_time_desc` (`date, startTime` desc, `_id` asc), `newest` (`createdAt: -1, _id: 1`).
+  - `page` (≥ 1, default 1), `limit` (1–100, default 20); `skip = (page - 1) * limit`; the page query and `countDocuments` run in parallel.
+
 ### Roles & access control
-- `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl` (default `""`, editable only via `PATCH /api/auth/profile`).
+- `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl`, `clinic` (default `""`, editable only via `PATCH /api/auth/profile`).
 - Valid values: `user | operator | admin` (`src/lib/roles.ts`). Unknown stored values are treated as `user`.
 - Every new email/password or Google user gets `role: "user"`.
 - Admin promotes users to `operator` / `admin` server-side (no admin plugin; role is a plain user field).
@@ -211,7 +253,7 @@ Collection: `doctors` (one document per doctor account, unique `userId`). Indexe
 - JSON only. Body limit `1mb`. `x-powered-by` disabled; `trust proxy` enabled (Vercel).
 - Success responses return the resource or `{ data, meta }` (auth routes return `{ user }`); errors always return `{ error: { code, message, details? } }` (Better Auth routes return Better Auth's own `{ code, message }` shape).
 - `400` validation → `{ error: { code: "VALIDATION_ERROR", message, details } }`; malformed JSON → `INVALID_JSON`; payload > 1 MB → `413 PAYLOAD_TOO_LARGE`.
-- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`, `409` conflict (e.g. `DOCTOR_NOT_VERIFIED`).
+- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`, `409` conflict (`DOCTOR_NOT_VERIFIED`, `SLOT_OVERLAP`, `SLOT_BOOKED`).
 - Service/route errors use `HttpError(status, code, message, details?)` (`src/lib/http-error.ts`) and are rendered by the app error handler.
 - `500` → generic message in production; stack logged server-side only.
 - `/api/payments/webhook` is excluded from `express.json()` so it can verify Stripe signatures against the raw body.
