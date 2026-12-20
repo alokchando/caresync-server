@@ -1,0 +1,80 @@
+import cors from "cors";
+import express, { type ErrorRequestHandler, type RequestHandler } from "express";
+import { clientOrigins, env, isProduction } from "./config/env.js";
+import { healthRouter } from "./routes/health.js";
+
+export const app = express();
+
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+
+/**
+ * CORS: only the client app(s) listed in CLIENT_URL may call this API with
+ * credentials. Requests without an Origin header (curl, server-to-server,
+ * Stripe webhooks) are allowed through.
+ */
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || clientOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error(`Origin ${origin} is not allowed by CORS`));
+    },
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    maxAge: 86_400,
+  }),
+);
+
+// Stripe webhooks need the raw body for signature verification, so the JSON
+// parser is mounted on every route except that one.
+app.use((req, res, next) => {
+  if (req.path === "/api/payments/webhook") {
+    next();
+    return;
+  }
+  express.json({ limit: "1mb" })(req, res, next);
+});
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+
+if (!isProduction) {
+  const logger: RequestHandler = (req, res, next) => {
+    const start = Date.now();
+    res.on("finish", () => {
+      console.log(`[http] ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - start}ms`);
+    });
+    next();
+  };
+  app.use(logger);
+}
+
+app.use("/api/health", healthRouter);
+
+app.use((_req, res) => {
+  res.status(404).json({
+    error: { code: "NOT_FOUND", message: "Route not found" },
+  });
+});
+
+const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
+  const message = error instanceof Error ? error.message : "Internal server error";
+  const isCorsError = message.includes("not allowed by CORS");
+
+  if (!isCorsError) {
+    console.error("[error]", error);
+  }
+
+  res.status(isCorsError ? 403 : 500).json({
+    error: {
+      code: isCorsError ? "CORS_FORBIDDEN" : "INTERNAL_ERROR",
+      message: isProduction && !isCorsError ? "Internal server error" : message,
+    },
+  });
+};
+
+app.use(errorHandler);
+
+export default app;
