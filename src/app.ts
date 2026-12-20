@@ -14,6 +14,7 @@ import { doctorsRouter } from "./routes/doctors.js";
 import { healthRouter } from "./routes/health.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { slotsRouter } from "./routes/slots.js";
+import { wishlistRouter } from "./routes/wishlist.js";
 
 export const app = express();
 
@@ -87,6 +88,7 @@ app.use("/api/appointments", appointmentsRouter);
 app.use("/api/payments", paymentsRouter);
 app.use("/api/ai", aiRouter);
 app.use("/api/analytics", analyticsRouter);
+app.use("/api/wishlist", wishlistRouter);
 
 app.use((_req, res) => {
   res.status(404).json({

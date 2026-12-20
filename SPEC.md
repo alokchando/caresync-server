@@ -26,7 +26,7 @@
 ### Layout
 ```
 src/
-  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot + appointment + payment indexes, listen, graceful shutdown
+  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot + appointment + payment + wishlist indexes, listen, graceful shutdown
   app.ts                   # Express app: CORS, Better Auth handler, body parsers, routes, 404 + errors
   config/env.ts            # Zod-validated environment contract (fail fast on boot)
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
@@ -48,6 +48,7 @@ src/
   services/payments.ts     # payments + payment_audits + stripe_webhook_events: Checkout sessions, webhook state machine, status sync, audit trail
   services/triage.ts       # Gemini triage: prompt + structured JSON output, normalization, department doctor matching, disclaimer
   services/analytics.ts    # operator + admin analytics via MongoDB aggregation ($match/$group/$project): revenue, appointments, rating, users, specialties
+  services/wishlist.ts     # wishlists collection: patient bookmarked doctors, list/add/remove with unique (userId, doctorId) index
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
@@ -65,6 +66,8 @@ src/
   routes/ai.ts             # POST /api/ai/triage
   routes/ai.schemas.ts     # Zod schema for the triage body (symptoms, history)
   routes/analytics.ts      # GET /api/analytics/operator, GET /api/analytics/admin
+  routes/wishlist.ts       # GET|POST|DELETE /api/wishlist, DELETE /api/wishlist/:doctorId
+  routes/wishlist.schemas.ts # Zod schemas for wishlist add/remove bodies
   routes/health.ts         # GET /api/health
 ```
 
@@ -294,6 +297,24 @@ Collection: `appointments` (one document per booking attempt; cancelled/complete
 - `sort`: `newest` (default; `createdAt: -1, _id: 1`), `date_time_asc` (`date, startTime, _id`), `date_time_desc` (`date, startTime` desc, `_id` asc).
 - `page` (≥ 1, default 1), `limit` (1–100, default 20); `skip = (page - 1) * limit`; page query and `countDocuments` run in parallel.
 - Errors: `400 VALIDATION_ERROR` (bad query/body), `400 INVALID_ID` (malformed path id), `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 APPOINTMENT_NOT_FOUND` / `SLOT_NOT_FOUND`, `409 APPOINTMENT_CONFLICT`, `409 INVALID_STATUS_TRANSITION`.
+
+### Wishlist — `/api/wishlist` (`src/services/wishlist.ts`, `src/routes/wishlist.ts`, `src/routes/wishlist.schemas.ts`)
+Collection: `wishlists` (one document per bookmarked doctor per user). Indexes (created at boot via `ensureWishlistIndexes()`): `wishlist_user_doctor_uidx` (unique `userId, doctorId`), `wishlist_user_created_idx` (`userId, createdAt: -1`).
+
+**Document**
+```
+{
+  _id, userId (ObjectId -> user), doctorId (ObjectId -> doctors._id),
+  createdAt
+}
+```
+- `WishlistItemPublic` DTO: `{ id, doctorId, createdAt }`.
+- Every route requires authentication (`requireAuth`; cookie, bearer token or JWT; `401 UNAUTHORIZED` otherwise). Bookmarks are always scoped to `req.user.id`; no client-supplied user id is accepted. Operators/admins inherit patient capabilities, so any signed-in user can manage their own wishlist.
+- **`GET /api/wishlist`** → `200 { data: WishlistItemPublic[], meta: { total } }`, newest bookmark first (`createdAt` desc). Returns only the caller's bookmarks.
+- **`POST /api/wishlist`** — body (non-strict, extra keys stripped) `{ doctorId }` where `doctorId` is a 24-character hex id (else `400 VALIDATION_ERROR`). The doctor must exist and not be suspended (`getPublicDoctorById`), else `404 DOCTOR_NOT_FOUND`. Idempotent: an upsert `$setOnInsert` on `{ userId, doctorId }`; newly created → `201 { wishlistItem: WishlistItemPublic, created: true }`, already bookmarked → `200 { wishlistItem, created: false }` (no duplicate). Concurrent upserts racing on the unique index resolve to the existing bookmark.
+- **`DELETE /api/wishlist/:doctorId`** → removes the caller's bookmark → `200 { deleted: true, doctorId }`. Invalid id → `400 INVALID_ID`; not bookmarked for this caller → `404 WISHLIST_ITEM_NOT_FOUND` (another user's bookmark can never be removed). Works even if the doctor profile was later suspended or deleted.
+- **`DELETE /api/wishlist`** — collection-level alias accepting `{ doctorId }` in the JSON body or `?doctorId=...` query string (same behavior/errors as the path-param route; malformed id in body/query → `400 VALIDATION_ERROR`).
+- Errors: `400 VALIDATION_ERROR`, `400 INVALID_ID`, `401 UNAUTHORIZED`, `404 DOCTOR_NOT_FOUND`, `404 WISHLIST_ITEM_NOT_FOUND`, `409 WISHLIST_CONFLICT` (rare upsert retry failure).
 
 ### Payments — Stripe Checkout + webhook (`src/services/payments.ts`, `src/routes/payments.ts`, `src/routes/payments.schemas.ts`)
 

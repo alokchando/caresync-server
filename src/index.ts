@@ -7,6 +7,7 @@ import { ensureAppointmentIndexes } from "./services/appointments.js";
 import { ensureDoctorIndexes } from "./services/doctors.js";
 import { ensurePaymentIndexes } from "./services/payments.js";
 import { ensureSlotIndexes } from "./services/slots.js";
+import { ensureWishlistIndexes } from "./services/wishlist.js";
 
 async function bootstrap(): Promise<void> {
   // A failed initial connection must not stop the HTTP server: `/api/health`
@@ -28,6 +29,7 @@ async function bootstrap(): Promise<void> {
     await ensureSlotIndexes();
     await ensureAppointmentIndexes();
     await ensurePaymentIndexes();
+    await ensureWishlistIndexes();
   } catch (error) {
     console.error(
       "[startup] database unavailable, skipping admin seed/indexes:",
