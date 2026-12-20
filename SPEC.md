@@ -26,7 +26,7 @@
 ### Layout
 ```
 src/
-  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot indexes, listen, graceful shutdown
+  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot + appointment indexes, listen, graceful shutdown
   app.ts                   # Express app: CORS, Better Auth handler, body parsers, routes, 404 + errors
   config/env.ts            # Zod-validated environment contract (fail fast on boot)
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
@@ -42,6 +42,7 @@ src/
   middleware/auth.ts       # getSession, resolveAuth, requireAuth (401), requireRole (403); session cookie / bearer token / JWT
   services/doctors.ts      # doctors collection: constants, indexes, upsert, listing/filter builder, admin moderation ops, DTOs
   services/slots.ts        # slots collection: indexes, create/update/delete with overlap checks, listing/filter, DTOs
+  services/appointments.ts # appointments collection: atomic booking + active-slot unique index, status state machine, role-scoped listing
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
@@ -49,6 +50,8 @@ src/
   routes/admin-doctors.ts  # GET /api/admin/doctors, PATCH verify/approve/reject/badge/suspend
   routes/slots.ts          # GET /api/slots, POST /api/slots, PATCH|DELETE /api/slots/:id
   routes/slots.schemas.ts  # Zod schemas for slot create/update bodies and list query
+  routes/appointments.ts   # GET|POST /api/appointments, PATCH /api/appointments/:id/status
+  routes/appointments.schemas.ts # Zod schemas for booking body, status transition body, list query
   routes/health.ts         # GET /api/health
 ```
 
@@ -201,7 +204,7 @@ Collection: `slots` (one document per consultation window offered by a doctor at
 - **Identity injection**: `doctorId` (`req.user.id`), `doctorName` (`req.user.name`) and `clinic` (`req.user.clinic`) always come from the session. Request bodies are non-strict Zod schemas, so any `doctorId`/`doctorName`/`clinic`/`isBooked` sent by the client is stripped.
 - **Clinic requirement**: creating a slot requires a non-empty profile `clinic` (set via `PATCH /api/auth/profile`), else `400 CLINIC_REQUIRED`.
 - **Ownership**: operators may `PATCH`/`DELETE` only their own slots (`slot.doctorId` equals the caller's id); admins may manage any slot. Foreign slot → `403 FORBIDDEN` (`"You can only manage your own slots"`).
-- **Booked slots** (`isBooked: true`, reserved for the future booking flow) cannot be modified or deleted → `409 SLOT_BOOKED` (checked after ownership).
+- **Booked slots** (`isBooked: true`) cannot be modified or deleted → `409 SLOT_BOOKED` (checked after ownership). `isBooked` is driven by appointments: booking sets it `true`, cancelling the appointment sets it back to `false` (slot reusable), completing leaves it `true` (time window consumed).
 - **Overlap enforcement**: checked before insert/update via the schedule index. There is no multi-document transaction on this deployment (standalone MongoDB), so a check-then-write race between two concurrent requests is possible; the unique constraint is intentionally not used because the interval rule cannot be expressed as a unique index. The same overlap query is run on update with `_id: { $ne: slotId }` so a slot never conflicts with itself.
 - **Error codes**: `400 VALIDATION_ERROR` (bad date/time, `endTime <= startTime`, empty PATCH), `400 INVALID_ID` (malformed slot id or `doctorId`), `400 CLINIC_REQUIRED`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 SLOT_NOT_FOUND`, `409 SLOT_OVERLAP` (message includes the conflicting `startTime-endTime`), `409 SLOT_BOOKED`.
 
@@ -218,6 +221,64 @@ Collection: `slots` (one document per consultation window offered by a doctor at
     - `isBooked` — `true | false`
   - `sort`: `date_time_asc` (default; `date, startTime, _id`), `date_time_desc` (`date, startTime` desc, `_id` asc), `newest` (`createdAt: -1, _id: 1`).
   - `page` (≥ 1, default 1), `limit` (1–100, default 20); `skip = (page - 1) * limit`; the page query and `countDocuments` run in parallel.
+
+### Appointments (`src/services/appointments.ts`, `src/routes/appointments.ts`, `src/routes/appointments.schemas.ts`)
+Collection: `appointments` (one document per booking attempt; cancelled/completed history is kept alongside newer bookings for the same slot). Indexes (created at boot via `ensureAppointmentIndexes()`): `appt_active_slot_uidx` — **unique partial** on `(doctorId, date, slotId)` with `partialFilterExpression: { isActive: true }`; `appt_patient_idx` (`patientId, createdAt: -1`), `appt_doctor_idx` (`doctorId, date, startTime`), `appt_slot_idx` (`slotId`), `appt_status_idx` (`status, date`), `appt_created_idx` (`createdAt: -1`).
+
+**Document**
+```
+{
+  _id, patientId (ObjectId -> user), patientName,
+  doctorId (ObjectId -> operator user), doctorName, clinic,
+  slotId (ObjectId -> slots), date, startTime, endTime,   // snapshot copied from the slot
+  status: "pending" | "confirmed" | "in-progress" | "completed" | "cancelled",
+  isActive: boolean,          // true while status is pending, confirmed or in-progress (not exposed)
+  reason, notes, prescription,
+  completedAt: Date | null, cancelledAt: Date | null,
+  createdAt, updatedAt
+}
+```
+- `AppointmentPublic` DTO: `id, patientId, patientName, doctorId, doctorName, clinic, slotId, date, startTime, endTime, status, reason, notes, prescription, completedAt, cancelledAt, createdAt, updatedAt` (`isActive` is never returned).
+- New appointments start `status: "pending"`, `isActive: true`, empty `notes`/`prescription`, null `completedAt`/`cancelledAt`.
+
+**Atomic booking & collision rule — `POST /api/appointments`**
+- Any authenticated user (`requireAuth`). Body is a non-strict Zod object `{ slotId, reason? }` (`slotId` 24-hex → else `400 VALIDATION_ERROR`; `reason` ≤ 500 chars). Spoofed `patientId`, `patientName`, `doctorId`, `doctorName`, `clinic`, `date`, `startTime`, `endTime`, `status`, `notes`, `prescription`, `isActive`, timestamps are stripped.
+- `patientId`/`patientName` are injected from the session; `doctorId`, `doctorName`, `clinic`, `date`, `startTime`, `endTime` are snapshotted from the referenced slot. Unknown slot → `404 SLOT_NOT_FOUND`.
+- **Collision key**: `(doctorId, date, slotId)` — at most one appointment in a blocking status (`pending`, `confirmed`, `in-progress`) may exist for that key; another booking returns `409 APPOINTMENT_CONFLICT`.
+- **How atomicity is guaranteed without multi-document transactions** (standalone MongoDB):
+  1. `slots.findOneAndUpdate({ _id: slotId, isBooked: false }, { $set: { isBooked: true } })` — single-document compare-and-set: exactly one concurrent request can claim a free slot; losers get `409 APPOINTMENT_CONFLICT`.
+  2. The appointment is inserted with `isActive: true`, guarded by the unique partial index `appt_active_slot_uidx`. A duplicate-key error (11000) rolls the slot claim back to `isBooked: false` and returns `409 APPOINTMENT_CONFLICT`.
+  - Any other insert failure also reverts the slot claim before rethrowing. Cancelling an appointment sets `isActive: false`, removing it from the partial index so the same slot can be booked again.
+- Responses: `201 { appointment: AppointmentPublic }`.
+
+**Status transitions — `PATCH /api/appointments/:id/status`**
+- Authenticated (`requireAuth`). Body (non-strict) `{ status, notes?, prescription? }`; `status` required and one of the five statuses (else `400 VALIDATION_ERROR`), `notes`/`prescription` trimmed ≤ 2000 chars (empty string clears; spoofed ids/dates/`isActive`/etc. are stripped).
+- **Staff** = admin (any appointment) or operator whose id equals `appointment.doctorId` (attending doctor). Allowed transitions:
+  - `pending` → `confirmed` | `in-progress` | `cancelled`
+  - `confirmed` → `in-progress` | `cancelled`
+  - `in-progress` → `completed` | `cancelled`
+  - `completed` and `cancelled` are terminal; same-status, reverse, back-to-`pending` or skipping-ahead transitions → `409 INVALID_STATUS_TRANSITION` (message lists allowed next statuses).
+- **Patient** = caller whose id equals `appointment.patientId` (when not staff): may only cancel their own `pending` or `confirmed` appointment → `cancelled`; any other target → `403 FORBIDDEN`; cancelling an `in-progress` appointment → `409 INVALID_STATUS_TRANSITION`; sending `notes` or `prescription` → `403 FORBIDDEN`.
+- Unrelated users/operators → `403 FORBIDDEN`.
+- `notes` and `prescription` are written only by staff, on any status change (only when supplied). Completing sets `completedAt`; cancelling sets `cancelledAt`.
+- The update is a conditional `findOneAndUpdate({ _id, status: previousStatus }, ...)`; if the appointment changed concurrently the service re-reads and re-validates (up to 3 attempts), so concurrent opposite transitions end with one `200` and one `409` (`INVALID_STATUS_TRANSITION`, or `APPOINTMENT_CONFLICT` if retries are exhausted).
+- Effects on the slot: blocking statuses (`pending`, `confirmed`, `in-progress`) keep `isActive: true` and the slot `isBooked: true`; `cancelled` sets `isActive: false` and releases the slot (`isBooked: false` if true); `completed` sets `isActive: false` but leaves the slot `isBooked: true`.
+- Responses: `200 { appointment: AppointmentPublic }`.
+
+**Role-scoped listing — `GET /api/appointments`**
+- Authenticated (`requireAuth`). Returns `{ data: AppointmentPublic[], meta: { total, page, limit, totalPages, hasNextPage, hasPreviousPage } }` (`total` is the count before `.skip()`/`.limit()`).
+- Scope (always applied first; filters are ANDed with it and can only narrow):
+  - `user` (patient): `patientId == req.user.id`
+  - `operator`: `doctorId == req.user.id` (appointments where they are the treating doctor)
+  - `admin`: all appointments
+- Optional filters (blank params treated as omitted):
+  - `status` — one of the five statuses
+  - `doctorId`, `patientId`, `slotId` — 24-hex ObjectIds (malformed → `400 VALIDATION_ERROR`)
+  - `date` — single valid calendar date; mutually exclusive with `fromDate`/`toDate`
+  - `fromDate` / `toDate` — inclusive date range (`$gte`/`$lte`); `fromDate <= toDate`
+- `sort`: `newest` (default; `createdAt: -1, _id: 1`), `date_time_asc` (`date, startTime, _id`), `date_time_desc` (`date, startTime` desc, `_id` asc).
+- `page` (≥ 1, default 1), `limit` (1–100, default 20); `skip = (page - 1) * limit`; page query and `countDocuments` run in parallel.
+- Errors: `400 VALIDATION_ERROR` (bad query/body), `400 INVALID_ID` (malformed path id), `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 APPOINTMENT_NOT_FOUND` / `SLOT_NOT_FOUND`, `409 APPOINTMENT_CONFLICT`, `409 INVALID_STATUS_TRANSITION`.
 
 ### Roles & access control
 - `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl`, `clinic` (default `""`, editable only via `PATCH /api/auth/profile`).
@@ -253,7 +314,7 @@ Collection: `slots` (one document per consultation window offered by a doctor at
 - JSON only. Body limit `1mb`. `x-powered-by` disabled; `trust proxy` enabled (Vercel).
 - Success responses return the resource or `{ data, meta }` (auth routes return `{ user }`); errors always return `{ error: { code, message, details? } }` (Better Auth routes return Better Auth's own `{ code, message }` shape).
 - `400` validation → `{ error: { code: "VALIDATION_ERROR", message, details } }`; malformed JSON → `INVALID_JSON`; payload > 1 MB → `413 PAYLOAD_TOO_LARGE`.
-- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`, `409` conflict (`DOCTOR_NOT_VERIFIED`, `SLOT_OVERLAP`, `SLOT_BOOKED`).
+- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`, `409` conflict (`DOCTOR_NOT_VERIFIED`, `SLOT_OVERLAP`, `SLOT_BOOKED`, `APPOINTMENT_CONFLICT`, `INVALID_STATUS_TRANSITION`).
 - Service/route errors use `HttpError(status, code, message, details?)` (`src/lib/http-error.ts`) and are rendered by the app error handler.
 - `500` → generic message in production; stack logged server-side only.
 - `/api/payments/webhook` is excluded from `express.json()` so it can verify Stripe signatures against the raw body.
