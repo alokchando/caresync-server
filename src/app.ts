@@ -5,6 +5,7 @@ import { authBasePath, authHandler } from "./lib/auth.js";
 import { HttpError } from "./lib/http-error.js";
 import { adminDoctorsRouter } from "./routes/admin-doctors.js";
 import { aiRouter } from "./routes/ai.js";
+import { analyticsRouter } from "./routes/analytics.js";
 import { appointmentsRouter } from "./routes/appointments.js";
 import { authRouter } from "./routes/auth.js";
 import { doctorsRouter } from "./routes/doctors.js";
@@ -81,6 +82,7 @@ app.use("/api/slots", slotsRouter);
 app.use("/api/appointments", appointmentsRouter);
 app.use("/api/payments", paymentsRouter);
 app.use("/api/ai", aiRouter);
+app.use("/api/analytics", analyticsRouter);
 
 app.use((_req, res) => {
   res.status(404).json({

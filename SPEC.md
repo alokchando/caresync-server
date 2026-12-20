@@ -47,6 +47,7 @@ src/
   services/appointments.ts # appointments collection: atomic booking + active-slot unique index, status state machine, role-scoped listing
   services/payments.ts     # payments + payment_audits + stripe_webhook_events: Checkout sessions, webhook state machine, status sync, audit trail
   services/triage.ts       # Gemini triage: prompt + structured JSON output, normalization, department doctor matching, disclaimer
+  services/analytics.ts    # operator analytics via MongoDB aggregation ($match/$group/$project): revenue, appointments, rating
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
@@ -60,6 +61,7 @@ src/
   routes/payments.schemas.ts # Zod schemas for checkout body, payment refs, outcome body, list/audit queries
   routes/ai.ts             # POST /api/ai/triage
   routes/ai.schemas.ts     # Zod schema for the triage body (symptoms, history)
+  routes/analytics.ts      # GET /api/analytics/operator
   routes/health.ts         # GET /api/health
 ```
 
@@ -356,6 +358,28 @@ Collections (indexes created at boot via `ensurePaymentIndexes()`):
 - `urgency`: `emergency | urgent | routine | self-care`.
 - The `disclaimer` is a fixed server-side string and is always included in every successful response.
 - Errors: `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `502 GEMINI_ERROR`, `503 GEMINI_NOT_CONFIGURED`.
+
+### Analytics — `GET /api/analytics/operator` (`src/services/analytics.ts`, `src/routes/analytics.ts`)
+- `requireRole("operator", "admin")` (`401 UNAUTHORIZED` when unauthenticated, `403 FORBIDDEN` for `user`). Metrics are always scoped to the caller's own user id (`doctorId = req.user.id`); no operator id is accepted from the request.
+- Computed with three MongoDB aggregation pipelines that each use `$match` → `$group` → `$project` (run in parallel):
+  - **Appointments** (`appointments`, `$match: { doctorId }`): `totalAppointments`, `completedCount` (`status === "completed"`), `monthlyAppointments` (scheduled `date` starts with the current UTC `YYYY-MM`), and any numeric `rating` in `[1, 5]` embedded on appointments.
+  - **Payments** (`payments`, `$match: { doctorId, status: "paid" }`): sum of `amount` (cents) → `totalRevenue` in USD major units (rounded to 2 decimals), plus `paidCount`.
+  - **Reviews** (`reviews` collection, `$match: { doctorId, rating: { $gte: 1, $lte: 5 } }`): `$avg` → `avgRating` (rounded to 2 decimals) + `ratingCount`. The `reviews` collection (`{ doctorId: ObjectId, rating: number }`) is not managed by another feature yet; if it has no ratings, the pipeline result for numeric `rating` fields embedded on the operator's appointments is used instead. If neither has ratings, `avgRating` is `null` and `ratingCount` is `0`.
+- Response `200`:
+```json
+{
+  "totalRevenue": 1240.5,
+  "monthlyAppointments": 8,
+  "avgRating": 4.75,
+  "completedCount": 23,
+  "totalAppointments": 41,
+  "paidCount": 19,
+  "ratingCount": 12,
+  "currency": "usd",
+  "month": "2026-12"
+}
+```
+- Empty data returns zeros (`avgRating: null`) rather than an error. Errors: `401 UNAUTHORIZED`, `403 FORBIDDEN`.
 
 ### Roles & access control
 - `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl`, `clinic` (default `""`, editable only via `PATCH /api/auth/profile`).
