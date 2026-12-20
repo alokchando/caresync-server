@@ -32,6 +32,7 @@ src/
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
   db/seed-admin.ts         # Idempotent admin seed (seedAdmin)
   scripts/seed-admin.ts    # CLI entry: npm run seed:admin
+  scripts/seed.ts          # Idempotent demo seed (seedAll): admin + 2 operators + patient + 6 specialties/doctors, slots, sample appointments/payments/audits, wishlist
   lib/auth.ts              # Better Auth instance (+ bearer & jwt plugins), authHandler, AuthSession/AuthUser types
   lib/users.ts             # PublicUser DTO, findUserById, updateUserProfile, updateUserRole, toPublicUser
   lib/password-policy.ts   # validatePasswordPolicy (min 6, 1 upper, 1 lower)
@@ -477,6 +478,20 @@ Collections (indexes created at boot via `ensurePaymentIndexes()`):
 - Writes the same shape as Better Auth's MongoDB adapter (`ObjectId` `_id`, `account.userId` as `ObjectId`, `accountId` = user id hex, `providerId: "credential"`).
 - The seeded password `12345678` is fixed by the spec and intentionally bypasses the password policy; the policy applies to user-chosen passwords.
 
+### Demo seed (`src/scripts/seed.ts`, `npm run seed`)
+- Idempotent full demo dataset via `seedAll()`; deterministic ObjectIds derived from a fixed namespace and `$setOnInsert` upserts, so re-running never duplicates or overwrites existing demo records. Ensures all collection indexes before writing.
+- Accounts: admin (`ADMIN_EMAIL`/`ADMIN_PASSWORD`, seeded with `seedAdmin`), 2 operators (`operator1@gmail.com` / `operator2@gmail.com`, password `Operator123`) linked to verified doctor profiles, 1 patient (`patient1@gmail.com`, password `Patient123`).
+- Doctor profiles: 6 verified/approved profiles across 6 specialties (`Cardiology`, `Dermatology`, `General Medicine`, `Neurology`, `Orthopedics`, `Pediatrics`). The first two belong to the operator accounts; the other four are directory profiles keyed by deterministic user ids.
+- Slots: 36 upcoming available slots (6 doctors × next 3 UTC days × 09:00 and 14:00) plus booked slots for the sample appointments.
+- Sample transactions/appointments: 6 appointments/payments — 4 paid & completed (2 with `paidAt` in the current UTC month, 2 in the previous month), 1 failed/pending active appointment, 1 pending/confirmed active appointment — with matching `payment_audits` entries; plus 2 patient wishlist bookmarks.
+- `seedAll()` is exported for reuse/tests; the CLI `main()` only runs when the file is executed directly.
+
+### Deployment (Vercel)
+- `vercel.json` uses `@vercel/node` to build `src/app.ts` and rewrites `/(.*)` to it, so the Express app runs as a single serverless function.
+- `src/index.ts` (local bootstrap: DB connect, admin seed, index creation, listen) is not used by the serverless entry; run `npm run seed` against the production database to create data and indexes.
+- Set environment variables in the Vercel project; point `SERVER_URL`/`BETTER_AUTH_URL` to the live API URL and `CLIENT_URL` to the client URL.
+- `README.md` documents overview, live URL, test credentials, env vars, API notes and deploy steps.
+
 ### API conventions
 - JSON only. Body limit `1mb`. `x-powered-by` disabled; `trust proxy` enabled (Vercel).
 - Success responses return the resource or `{ data, meta }` (auth routes return `{ user }`); errors always return `{ error: { code, message, details? } }` (Better Auth routes return Better Auth's own `{ code, message }` shape).
@@ -493,5 +508,6 @@ Collections (indexes created at boot via `ensurePaymentIndexes()`):
 - `npm run build` — `tsc` → `dist/`
 - `npm start` — `node dist/index.js`
 - `npm run seed:admin` — seed/promote the admin account without starting the server
+- `npm run seed` — seed the full demo dataset without starting the server
 - `npm run typecheck` — `tsc --noEmit`
 - ESM (`"type": "module"`, NodeNext): relative imports require `.js` extensions.
