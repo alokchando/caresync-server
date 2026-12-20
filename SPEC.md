@@ -26,7 +26,7 @@
 ### Layout
 ```
 src/
-  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot + appointment indexes, listen, graceful shutdown
+  index.ts                 # bootstrap: connect DB, seed admin, doctor + slot + appointment + payment indexes, listen, graceful shutdown
   app.ts                   # Express app: CORS, Better Auth handler, body parsers, routes, 404 + errors
   config/env.ts            # Zod-validated environment contract (fail fast on boot)
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
@@ -39,10 +39,12 @@ src/
   lib/http-error.ts        # HttpError(status, code, message, details?) rendered by the app error handler
   lib/validation.ts        # sendValidationError → 400 VALIDATION_ERROR { message, details[] }
   lib/regex.ts             # escapeRegex (literal matching for user input in MongoDB $regex)
+  lib/stripe.ts            # Stripe SDK singleton, webhook secret guard, Checkout redirect URLs (STRIPE_SUCCESS_URL/CANCEL_URL)
   middleware/auth.ts       # getSession, resolveAuth, requireAuth (401), requireRole (403); session cookie / bearer token / JWT
   services/doctors.ts      # doctors collection: constants, indexes, upsert, listing/filter builder, admin moderation ops, DTOs
   services/slots.ts        # slots collection: indexes, create/update/delete with overlap checks, listing/filter, DTOs
   services/appointments.ts # appointments collection: atomic booking + active-slot unique index, status state machine, role-scoped listing
+  services/payments.ts     # payments + payment_audits + stripe_webhook_events: Checkout sessions, webhook state machine, status sync, audit trail
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
@@ -52,6 +54,8 @@ src/
   routes/slots.schemas.ts  # Zod schemas for slot create/update bodies and list query
   routes/appointments.ts   # GET|POST /api/appointments, PATCH /api/appointments/:id/status
   routes/appointments.schemas.ts # Zod schemas for booking body, status transition body, list query
+  routes/payments.ts       # POST /api/payments/checkout, POST /api/payments/webhook, success/fail/cancel/status sync, audit list, payment list/detail
+  routes/payments.schemas.ts # Zod schemas for checkout body, payment refs, outcome body, list/audit queries
   routes/health.ts         # GET /api/health
 ```
 
@@ -74,6 +78,8 @@ src/
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | no | — | Both required to enable Google sign-in; otherwise provider is disabled with a warning |
 | `STRIPE_SECRET_KEY` | no | — | Must start with `sk_` |
 | `STRIPE_WEBHOOK_SECRET` | no | — | Must start with `whsec_` |
+| `STRIPE_SUCCESS_URL` | no | `<CLIENT_URL>/payments/success?session_id={CHECKOUT_SESSION_ID}` | Checkout success redirect; `{CHECKOUT_SESSION_ID}` is expanded by Stripe |
+| `STRIPE_CANCEL_URL` | no | `<CLIENT_URL>/payments/cancel?session_id={CHECKOUT_SESSION_ID}` | Checkout cancel redirect |
 | `GEMINI_API_KEY` | no | — | Gemini triage |
 | `GEMINI_MODEL` | no | `gemini-2.0-flash` | |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | no | `admin@gmail.com` / `12345678` | Seed admin |
@@ -279,6 +285,47 @@ Collection: `appointments` (one document per booking attempt; cancelled/complete
 - `sort`: `newest` (default; `createdAt: -1, _id: 1`), `date_time_asc` (`date, startTime, _id`), `date_time_desc` (`date, startTime` desc, `_id` asc).
 - `page` (≥ 1, default 1), `limit` (1–100, default 20); `skip = (page - 1) * limit`; page query and `countDocuments` run in parallel.
 - Errors: `400 VALIDATION_ERROR` (bad query/body), `400 INVALID_ID` (malformed path id), `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 APPOINTMENT_NOT_FOUND` / `SLOT_NOT_FOUND`, `409 APPOINTMENT_CONFLICT`, `409 INVALID_STATUS_TRANSITION`.
+
+### Payments — Stripe Checkout + webhook (`src/services/payments.ts`, `src/routes/payments.ts`, `src/routes/payments.schemas.ts`)
+
+Collections (indexes created at boot via `ensurePaymentIndexes()`):
+- `payments` — one document per Checkout Session attempt. Indexes: `pay_bookingRef_uidx` (unique `bookingRef`), `pay_pending_appointment_uidx` (unique partial on `appointmentId` where `status: "pending"` — at most one open checkout per appointment), `pay_session_uidx` (unique partial on `stripeSessionId` where string), `pay_patient_idx`, `pay_doctor_idx`, `pay_status_idx`, `pay_created_idx`.
+- `payment_audits` — append-only audit trail. Indexes: `payaudit_payment_idx`, `payaudit_booking_idx`, `payaudit_patient_idx`, `payaudit_doctor_idx`, `payaudit_action_idx`, `payaudit_event_idx`, `payaudit_created_idx`.
+- `stripe_webhook_events` — processed Stripe event ids (`_id: event.id`, TTL 30 days) for idempotency.
+
+**Payment document**
+```
+{
+  _id, appointmentId, patientId, patientName,
+  doctorId, doctorName, clinic, date, startTime, endTime,   // snapshot from the appointment
+  amount (cents, from doctor.fee * 100), currency: "usd",
+  status: "pending" | "paid" | "failed" | "cancelled" | "expired",
+  bookingRef: "CS-XXXXXXXXXX" (10 uppercase hex, unique),
+  description,
+  stripeSessionId, stripePaymentIntentId, checkoutUrl, checkoutExpiresAt,
+  txId (Stripe PaymentIntent id, set when paid),
+  paidAt, failedAt, cancelledAt, expiredAt,
+  createdAt, updatedAt
+}
+```
+- `PaymentPublic` DTO: `id, appointmentId, patientId, patientName, doctorId, doctorName, clinic, date, startTime, endTime, amount, currency, status, bookingRef, description, sessionId, checkoutUrl, checkoutExpiresAt, txId, paidAt, failedAt, cancelledAt, expiredAt, createdAt, updatedAt`.
+- `PaymentAuditPublic` DTO: `id, paymentId, bookingRef, appointmentId, patientId, doctorId, action, status, actorType ("user" | "stripe" | "system"), actorId, stripeEventId, eventType, txId, message, metadata, createdAt`.
+- Audit actions: `checkout.created`, `checkout.reused`, `checkout.failed`, `payment.paid`, `payment.failed`, `payment.cancelled`, `payment.expired`, `webhook.received`.
+- Status rules: Stripe is authoritative — a `paid` payment is never downgraded; client `fail`/`cancel` still yields to a later verified webhook/status sync. `paid` sets `paidAt` (Stripe event timestamp for webhooks), `txId` / `stripePaymentIntentId` (PaymentIntent id), and keeps `bookingRef`. `failed` / `cancelled` / `expired` set their timestamps. Every transition appends an audit entry with `bookingRef`, `txId`, `status`, `stripeEventId`/`eventType` and timestamp.
+- **Identity/amount**: checkout accepts only `appointmentId`; amount and currency come from the doctors collection (`fee` USD whole units → cents), and patient/doctor/slot details are snapshotted from the appointment. Non-strict body strips spoofed fields.
+
+**Endpoints**
+- `POST /api/payments/checkout` — `requireAuth`. Body `{ appointmentId }`. Only the appointment's patient (or an admin) may pay; appointment must be `pending` or `confirmed` (else `409 APPOINTMENT_NOT_PAYABLE`); already paid → `409 ALREADY_PAID`; doctor fee < $0.50 or missing → `400 FEE_NOT_CONFIGURED`; missing keys → `503 STRIPE_NOT_CONFIGURED`. Creates a Stripe Checkout Session (`mode: "payment"`, card/dynamic payment methods, 60-minute expiry, `client_reference_id` + `metadata` = `bookingRef`/`paymentId`/`appointmentId`/patient/doctor, `STRIPE_SUCCESS_URL`/`STRIPE_CANCEL_URL` redirects) and stores the session id, URL and expiry. An unexpired open session for the same appointment is reused (`200`, `reused: true`); an expired pending attempt is marked `expired` and a new payment is created (`201`, `reused: false`). Response: `{ payment, checkoutUrl, sessionId, reused }`. Stripe API failures → `502 STRIPE_ERROR` and the attempt is marked `failed`.
+- `POST /api/payments/webhook` — no auth; raw JSON body (`express.raw`) with `Stripe-Signature` verified with `STRIPE_WEBHOOK_SECRET` against the raw bytes. Missing/invalid signature → `400 INVALID_SIGNATURE`; missing raw body → `400 INVALID_PAYLOAD`; missing secret → `503 STRIPE_WEBHOOK_NOT_CONFIGURED`. Event ids are claimed in `stripe_webhook_events` before handling (duplicate delivery → `200 { received: true, duplicate: true, ... }`); a failed handler releases the claim so Stripe's retry is processed. Handled events: `checkout.session.completed` / `checkout.session.async_payment_succeeded` (only when `payment_status === "paid"` → mark `paid`, save `txId`, `bookingRef` in audit, timestamp = event `created`), `checkout.session.async_payment_failed` → `failed`, `checkout.session.expired` → `expired`, `payment_intent.succeeded` → mark `paid` with `txId = payment_intent.id`, `payment_intent.payment_failed` → audit only (Checkout stays open for retry). Unknown types are acknowledged and ignored. Response: `{ received, duplicate, handled, bookingRef, status }`.
+- **Status sync after the Stripe redirect** (`requireAuth`; payment visible to its patient, attending doctor, or admin):
+  - `GET /api/payments/success?session_id=…` or `?bookingRef=…` — reconciles with Stripe (`checkout.sessions.retrieve`) and returns `{ payment, paid }`. Never trusts the client: marks `paid` only when Stripe reports `payment_status === "paid"`, marks `expired` when the session expired.
+  - `GET|POST /api/payments/fail` — accepts `bookingRef` / `session_id` (query for GET, JSON body for POST). Re-checks Stripe first (a paid session stays `paid`); otherwise expires the Stripe Checkout Session and marks the payment `failed` (if still `pending`). Returns `{ payment, paid, status }`.
+  - `GET|POST /api/payments/cancel` — same as `/fail` but marks the payment `cancelled` (sets `cancelledAt`).
+  - `GET /api/payments/status/:bookingRef` — sync from Stripe and return `{ payment }`.
+  - `POST /api/payments/status/:bookingRef` — body `{ outcome: "success" | "fail" | "cancel" }`; single entry point for the redirect page (same rules as above).
+- **Audit list** — `GET /api/payments/audit` (`requireAuth`), newest first by default. Role scope: `user` sees their own payments' entries, `operator` sees entries where they are patient or doctor, `admin` sees all. Query filters: `paymentId`, `appointmentId`, `bookingRef`, `action`, `status`, `fromDate` / `toDate` (UTC calendar days on `createdAt`), `sort` (`newest` default, `oldest`), `page` (≥1, default 1), `limit` (1–100, default 20). Response: `{ data: PaymentAuditPublic[], meta }`. `GET /api/payments/:bookingRef/audit` returns the same envelope scoped to one payment (authorized via the payment).
+- **Listing / detail** — `GET /api/payments` (`requireAuth`, role-scoped like the audit list; filters `status`, `appointmentId`, `patientId`, `doctorId`, `bookingRef`, `date`/`fromDate`/`toDate`, `sort`, `page`, `limit`) → `{ data: PaymentPublic[], meta }`; `GET /api/payments/:bookingRef` → `{ payment }`.
+- Errors: `400 VALIDATION_ERROR`, `400 INVALID_ID`, `400 INVALID_BOOKING_REF`, `400 INVALID_SIGNATURE`, `400 INVALID_PAYLOAD`, `400 FEE_NOT_CONFIGURED`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 APPOINTMENT_NOT_FOUND` / `DOCTOR_NOT_FOUND` / `PAYMENT_NOT_FOUND`, `409 APPOINTMENT_NOT_PAYABLE` / `ALREADY_PAID` / `CHECKOUT_IN_PROGRESS`, `502 STRIPE_ERROR`, `503 STRIPE_NOT_CONFIGURED` / `STRIPE_WEBHOOK_NOT_CONFIGURED`.
 
 ### Roles & access control
 - `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl`, `clinic` (default `""`, editable only via `PATCH /api/auth/profile`).

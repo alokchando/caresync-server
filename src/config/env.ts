@@ -49,6 +49,10 @@ const envSchema = z.object({
 
   STRIPE_SECRET_KEY: optional(z.string().startsWith("sk_")),
   STRIPE_WEBHOOK_SECRET: optional(z.string().startsWith("whsec_")),
+  // Redirect targets for Stripe Checkout; `{CHECKOUT_SESSION_ID}` is expanded
+  // by Stripe. Defaults point at `<CLIENT_URL>/payments/{success,cancel}`.
+  STRIPE_SUCCESS_URL: optional(z.string().url()),
+  STRIPE_CANCEL_URL: optional(z.string().url()),
 
   GEMINI_API_KEY: optional(z.string().min(1)),
   GEMINI_MODEL: z.string().min(1).default("gemini-2.0-flash"),

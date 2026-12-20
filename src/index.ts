@@ -5,6 +5,7 @@ import { seedAdmin } from "./db/seed-admin.js";
 import { googleOAuthEnabled } from "./lib/auth.js";
 import { ensureAppointmentIndexes } from "./services/appointments.js";
 import { ensureDoctorIndexes } from "./services/doctors.js";
+import { ensurePaymentIndexes } from "./services/payments.js";
 import { ensureSlotIndexes } from "./services/slots.js";
 
 async function bootstrap(): Promise<void> {
@@ -26,6 +27,7 @@ async function bootstrap(): Promise<void> {
     await ensureDoctorIndexes();
     await ensureSlotIndexes();
     await ensureAppointmentIndexes();
+    await ensurePaymentIndexes();
   } catch (error) {
     console.error(
       "[startup] database unavailable, skipping admin seed/indexes:",
