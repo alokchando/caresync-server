@@ -1,6 +1,7 @@
 import express, { Router } from "express";
 import { z } from "zod";
 import { updateUserProfile, type ProfileUpdate } from "../lib/users.js";
+import { sendValidationError } from "../lib/validation.js";
 import { requireAuth } from "../middleware/auth.js";
 
 const PHONE_PATTERN = /^\+?[0-9][0-9\s\-()]{6,19}$/;
@@ -60,16 +61,7 @@ authRouter.patch(
       const parsed = profileUpdateSchema.safeParse(req.body);
 
       if (!parsed.success) {
-        res.status(400).json({
-          error: {
-            code: "VALIDATION_ERROR",
-            message: parsed.error.issues[0]?.message ?? "Invalid request body",
-            details: parsed.error.issues.map((issue) => ({
-              path: issue.path.join(".") || "(body)",
-              message: issue.message,
-            })),
-          },
-        });
+        sendValidationError(res, parsed.error);
         return;
       }
 

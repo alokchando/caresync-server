@@ -3,6 +3,7 @@ import { env } from "./config/env.js";
 import { closeDb, connectDb } from "./db/mongo.js";
 import { seedAdmin } from "./db/seed-admin.js";
 import { googleOAuthEnabled } from "./lib/auth.js";
+import { ensureDoctorIndexes } from "./services/doctors.js";
 
 async function bootstrap(): Promise<void> {
   // A failed initial connection must not stop the HTTP server: `/api/health`
@@ -19,9 +20,11 @@ async function bootstrap(): Promise<void> {
     console.log(
       `[seed] admin ${seeded.email} ready${changes.length ? ` (${changes.join(", ")})` : " (no changes)"}`,
     );
+
+    await ensureDoctorIndexes();
   } catch (error) {
     console.error(
-      "[startup] database unavailable, skipping admin seed:",
+      "[startup] database unavailable, skipping admin seed/indexes:",
       error instanceof Error ? error.message : error,
     );
   }

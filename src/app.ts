@@ -2,7 +2,10 @@ import cors from "cors";
 import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import { clientOrigins, env, isProduction } from "./config/env.js";
 import { authBasePath, authHandler } from "./lib/auth.js";
+import { HttpError } from "./lib/http-error.js";
+import { adminDoctorsRouter } from "./routes/admin-doctors.js";
 import { authRouter } from "./routes/auth.js";
+import { doctorsRouter } from "./routes/doctors.js";
 import { healthRouter } from "./routes/health.js";
 
 export const app = express();
@@ -68,6 +71,8 @@ if (!isProduction) {
 }
 
 app.use("/api/health", healthRouter);
+app.use("/api/doctors", doctorsRouter);
+app.use("/api/admin/doctors", adminDoctorsRouter);
 
 app.use((_req, res) => {
   res.status(404).json({
@@ -91,6 +96,17 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
   if (bodyError?.type === "entity.too.large") {
     res.status(413).json({
       error: { code: "PAYLOAD_TOO_LARGE", message: "Request body is too large" },
+    });
+    return;
+  }
+
+  if (error instanceof HttpError) {
+    res.status(error.status).json({
+      error: {
+        code: error.code,
+        message: error.message,
+        ...(error.details ? { details: error.details } : {}),
+      },
     });
     return;
   }

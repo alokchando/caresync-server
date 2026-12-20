@@ -16,7 +16,7 @@
 - Env secrets in `.env` / `.env.local` only
 
 ## Key Routes
-- API: `/api/health`, `/api/auth/*`, `/api/doctors`, `/api/slots`, `/api/appointments`, `/api/payments/*`, `/api/ai/triage`, `/api/analytics/operator`, `/api/analytics/admin`, `/api/wishlist`
+- API: `/api/health`, `/api/auth/*`, `/api/doctors`, `/api/slots`, `/api/appointments`, `/api/payments/*`, `/api/ai/triage`, `/api/analytics/operator`, `/api/analytics/admin`, `/api/wishlist`, `/api/admin/doctors/*`
 - Dashboards: `/dashboard/patient`, `/dashboard/operator`, `/dashboard/admin`
 
 ---
@@ -26,7 +26,7 @@
 ### Layout
 ```
 src/
-  index.ts                 # bootstrap: connect DB, seed admin, listen, graceful shutdown
+  index.ts                 # bootstrap: connect DB, seed admin, doctor indexes, listen, graceful shutdown
   app.ts                   # Express app: CORS, Better Auth handler, body parsers, routes, 404 + errors
   config/env.ts            # Zod-validated environment contract (fail fast on boot)
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
@@ -36,9 +36,15 @@ src/
   lib/users.ts             # PublicUser DTO, findUserById, updateUserProfile, toPublicUser
   lib/password-policy.ts   # validatePasswordPolicy (min 6, 1 upper, 1 lower)
   lib/roles.ts             # ROLES, Role, DEFAULT_ROLE ("user"), toRole
+  lib/http-error.ts        # HttpError(status, code, message, details?) rendered by the app error handler
+  lib/validation.ts        # sendValidationError → 400 VALIDATION_ERROR { message, details[] }
   middleware/auth.ts       # getSession, resolveAuth, requireAuth (401), requireRole (403); session cookie / bearer token / JWT
+  services/doctors.ts      # doctors collection: constants, indexes, upsert, listing/filter builder, admin moderation ops, DTOs
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
+  routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
+  routes/doctors.schemas.ts# Zod schemas for doctor profile, list query, admin moderation bodies
+  routes/admin-doctors.ts  # GET /api/admin/doctors, PATCH verify/approve/reject/badge/suspend
   routes/health.ts         # GET /api/health
 ```
 
@@ -121,6 +127,56 @@ Registered under `/api/auth` **before** Better Auth's catch-all handler; `PATCH 
   - `avatarUrl`: `""` to clear, or valid URL ≤ 2048 chars
   - Errors: `400 { error: { code: "VALIDATION_ERROR", message, details: [{ path, message }] } }`, `400 INVALID_JSON` for malformed JSON, `404 USER_NOT_FOUND` if the user row is gone.
 
+### Doctors directory (`src/services/doctors.ts`, `src/routes/doctors.ts`, `src/routes/admin-doctors.ts`)
+Collection: `doctors` (one document per doctor account, unique `userId`). Indexes (created at boot via `ensureDoctorIndexes()`): `doctor_userId_uidx` (unique), `doctor_directory_idx` (`verified, suspended, department, fee`), `doctor_location_idx`, `doctor_name_idx`, `doctor_created_idx`.
+
+**Document**
+```
+{
+  _id, userId (ObjectId -> user),
+  fullName, department, specialization, qualifications[], bio,
+  fee (whole USD, 0-10000), location, experienceYears, languages[], avatarUrl,
+  // admin-controlled only:
+  verificationStatus: "pending" | "approved" | "rejected",
+  verified: boolean,                 // true iff approved
+  rejectionReason: string | null,
+  badge: "featured" | "top-rated" | "rising-star" | null,
+  suspended: boolean, suspensionReason: string | null, suspendedAt: Date | null,
+  verifiedAt: Date | null, verifiedBy: ObjectId | null,
+  createdAt, updatedAt
+}
+```
+- `department` must be one of: Cardiology, Dermatology, Endocrinology, Gastroenterology, General Medicine, Neurology, Obstetrics & Gynecology, Ophthalmology, Orthopedics, Pediatrics, Psychiatry, Pulmonology (input is matched case-insensitively and stored canonical).
+- **`DoctorPublic`** DTO (public endpoints): `id, fullName, department, specialization, qualifications, bio, fee, location, experienceYears, languages, avatarUrl, verified, badge, verifiedAt, createdAt, updatedAt`.
+- **`DoctorProfile`** DTO (owner `/me` and admin routes): `DoctorPublic` + `userId, verificationStatus, rejectionReason, suspended, suspensionReason, suspendedAt, verifiedBy`. No credentials/emails are ever returned.
+
+**Profile (signed-in doctor; cookie, bearer token or JWT)**
+- `GET /api/doctors/me` → `200 { doctor: DoctorProfile }`, or `404 DOCTOR_PROFILE_NOT_FOUND`.
+- `PUT /api/doctors/me` — upsert. Body `.strict()`; admin fields are rejected by validation.
+  - Fields: `fullName` (2-80, defaults to account name on create), `department`, `specialization` (2-100), `fee` (int 0-10000, USD), `location` (2-100), `bio` (≤1000), `qualifications` (≤10 strings ≤120), `experienceYears` (int 0-70), `languages` (≤10 strings ≤40), `avatarUrl` (URL or `""`).
+  - Create: requires `department`, `specialization`, `fee`, `location` → `201 { doctor, created: true }`; starts `pending`, `verified: false`, `badge: null`, `suspended: false`.
+  - Update: any subset → `200 { doctor, created: false }`; only provided keys change. Admin fields are never modified. Editing a `rejected` profile re-submits it (`verificationStatus: "pending"`, `rejectionReason: null`).
+- `GET /api/doctors/:id` → `200 { doctor: DoctorPublic }` for a non-suspended doctor; `404 DOCTOR_NOT_FOUND` if missing, invalid id or suspended.
+
+**Public directory — `GET /api/doctors`**
+- Always excludes `suspended: true` doctors. Response `{ data: DoctorPublic[], meta: { total, page, limit, totalPages, hasNextPage, hasPreviousPage } }` where `total` is the count for the whole filter (before `.skip()`/`.limit()`).
+- Compound filters (all ANDed; blank params are treated as omitted):
+  - `department` — canonical name, case-insensitive (unknown → `400 VALIDATION_ERROR`)
+  - `minFee`, `maxFee` — integer USD bounds inclusive (`$gte` / `$lte`); `minFee <= maxFee`
+  - `location` — case-insensitive substring (`$regex`, escaped)
+  - `verified` — `true | false`
+  - `q` — case-insensitive escaped regex over `fullName, specialization, department, location, bio, languages, qualifications`
+- `sort` — `newest` (default, `createdAt desc`), `fee_asc`, `fee_desc`, `experience_desc`, `name_asc`; `_id asc` tiebreaker for stable pages.
+- `page` (≥1, default 1), `limit` (1-50, default 12); `skip = (page - 1) * limit`; queries run in parallel with `countDocuments`.
+
+**Admin moderation — `/api/admin/doctors` (`requireRole("admin")`; `401`/`403` otherwise)**
+- `GET /api/admin/doctors` — same filters as public plus `status` (`pending | approved | rejected`) and `suspended` (`true | false`); includes suspended/hidden profiles. Returns `{ data: DoctorProfile[], meta }`.
+- `PATCH /api/admin/doctors/:id/verify` (alias `/approve`) — no body. Sets `approved`, `verified: true`, `verifiedAt`, `verifiedBy: admin`, clears `rejectionReason`. Idempotent for already-approved profiles (keeps original `verifiedAt`). → `{ doctor }`.
+- `PATCH /api/admin/doctors/:id/reject` — body `{ reason }` (3-300 chars). Sets `rejected`, `verified: false`, `rejectionReason`, `verifiedBy`, clears `verifiedAt` and `badge`. → `{ doctor }`.
+- `PATCH /api/admin/doctors/:id/badge` — body `{ badge: "featured" | "top-rated" | "rising-star" | null }` (`null` removes). Requires `verified: true`, else `409 DOCTOR_NOT_VERIFIED`. → `{ doctor }`.
+- `PATCH /api/admin/doctors/:id/suspend` — body `{ suspended: boolean, reason? }` (3-300 chars). Suspend sets `suspended: true`, `suspensionReason`, `suspendedAt` (hides from public list/detail; keeps verification); reinstate clears them. → `{ doctor }`.
+- Errors: `400 INVALID_ID` (malformed ObjectId), `400 VALIDATION_ERROR`, `404 DOCTOR_NOT_FOUND`, `409 DOCTOR_NOT_VERIFIED`.
+
 ### Roles & access control
 - `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl` (default `""`, editable only via `PATCH /api/auth/profile`).
 - Valid values: `user | operator | admin` (`src/lib/roles.ts`). Unknown stored values are treated as `user`.
@@ -155,7 +211,8 @@ Registered under `/api/auth` **before** Better Auth's catch-all handler; `PATCH 
 - JSON only. Body limit `1mb`. `x-powered-by` disabled; `trust proxy` enabled (Vercel).
 - Success responses return the resource or `{ data, meta }` (auth routes return `{ user }`); errors always return `{ error: { code, message, details? } }` (Better Auth routes return Better Auth's own `{ code, message }` shape).
 - `400` validation → `{ error: { code: "VALIDATION_ERROR", message, details } }`; malformed JSON → `INVALID_JSON`; payload > 1 MB → `413 PAYLOAD_TOO_LARGE`.
-- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`.
+- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`, `409` conflict (e.g. `DOCTOR_NOT_VERIFIED`).
+- Service/route errors use `HttpError(status, code, message, details?)` (`src/lib/http-error.ts`) and are rendered by the app error handler.
 - `500` → generic message in production; stack logged server-side only.
 - `/api/payments/webhook` is excluded from `express.json()` so it can verify Stripe signatures against the raw body.
 - `/api/auth/me` and `/api/auth/profile` are registered before Better Auth's `/api/auth/*` catch-all; the profile route uses a route-level JSON parser.
