@@ -32,11 +32,13 @@ src/
   db/mongo.ts              # Native MongoDB client singleton: connectDb, getDb, getDbSync, pingDb, getDbState, closeDb
   db/seed-admin.ts         # Idempotent admin seed (seedAdmin)
   scripts/seed-admin.ts    # CLI entry: npm run seed:admin
-  lib/auth.ts              # Better Auth instance, authHandler, AuthSession/AuthUser types
-  lib/session.ts           # getSession helper, requireAuth, requireRole middlewares
+  lib/auth.ts              # Better Auth instance (+ bearer & jwt plugins), authHandler, AuthSession/AuthUser types
+  lib/users.ts             # PublicUser DTO, findUserById, updateUserProfile, toPublicUser
   lib/password-policy.ts   # validatePasswordPolicy (min 6, 1 upper, 1 lower)
   lib/roles.ts             # ROLES, Role, DEFAULT_ROLE ("user"), toRole
-  types/express.d.ts       # req.user / req.session augmentation
+  middleware/auth.ts       # getSession, resolveAuth, requireAuth (401), requireRole (403); session cookie / bearer token / JWT
+  types/express.d.ts       # req.user / req.session / req.authMethod augmentation
+  routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/health.ts         # GET /api/health
 ```
 
@@ -92,15 +94,35 @@ Always returns `200` so the client can distinguish "API down" from "API up, DB d
 - Google OAuth: enabled only when `GOOGLE_CLIENT_ID` + `GOOGLE_CLIENT_SECRET` are set. Authorized redirect URI: `<BETTER_AUTH_URL>/api/auth/callback/google`.
 - Session: 7-day expiry, refreshed once per day; cookie `httpOnly`, `sameSite: "lax"` in dev and `"none"; secure` in production (client and API are on separate Vercel domains).
 - Trusted origins: `CLIENT_URL` entries.
+- Plugins: `bearer()` and `jwt()`.
+  - `bearer` accepts `Authorization: Bearer <token>` where the token is the signed session token returned in the `set-auth-token` response header (also exposed via CORS).
+  - `jwt` issues EdDSA JWTs (15 min default): `GET /api/auth/token` → `{ token }`, and the `set-auth-jwt` header on get-session. Keys live in the `jwks` collection. Use a JWT as `Authorization: Bearer <jwt>` against API routes.
 - Client usage (Next.js): call `http://localhost:4000/api/auth/*` with `credentials: "include"`.
   - `POST /api/auth/sign-up/email` `{ name, email, password }`
   - `POST /api/auth/sign-in/email` `{ email, password }`
   - `POST /api/auth/sign-in/social` `{ provider: "google", callbackURL }` → `{ url }` to redirect to
   - `GET  /api/auth/get-session` → `{ session, user } | null`
+  - `GET  /api/auth/token` → `{ token }` JWT (requires a session)
   - `POST /api/auth/sign-out`
+  - `GET  /api/auth/me` → `{ user }` (session, bearer token or JWT)
+  - `PATCH /api/auth/profile` → `{ user }` (session, bearer token or JWT)
+
+### Profile & current user (`src/routes/auth.ts`, `src/lib/users.ts`)
+Registered under `/api/auth` **before** Better Auth's catch-all handler; `PATCH /profile` parses its own JSON body so Better Auth keeps raw streams.
+
+- `PublicUser` (response DTO for `req.user`, `/me`, `/profile`):
+  `{ id, name, email, emailVerified, image, role, bio, phone, avatarUrl, createdAt, updatedAt }` — never exposes password hashes or internal account data.
+- `bio`, `phone`, `avatarUrl` are Better Auth user `additionalFields` (`input: false`, defaults `""`) written only through the validated profile route.
+- `GET /api/auth/me` → `200 { user }`; `401 UNAUTHORIZED` when not signed in.
+- `PATCH /api/auth/profile` — all fields optional, at least one required, unknown keys rejected (`.strict()`), `$set` only the provided keys + `updatedAt`:
+  - `name`: string, trimmed, 2–80 chars
+  - `bio`: string, trimmed, 0–500 chars (`""` clears)
+  - `phone`: `""` to clear, or `+?` then 7–20 digits/spaces/`-`/`()` 
+  - `avatarUrl`: `""` to clear, or valid URL ≤ 2048 chars
+  - Errors: `400 { error: { code: "VALIDATION_ERROR", message, details: [{ path, message }] } }`, `400 INVALID_JSON` for malformed JSON, `404 USER_NOT_FOUND` if the user row is gone.
 
 ### Roles & access control
-- `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`.
+- `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl` (default `""`, editable only via `PATCH /api/auth/profile`).
 - Valid values: `user | operator | admin` (`src/lib/roles.ts`). Unknown stored values are treated as `user`.
 - Every new email/password or Google user gets `role: "user"`.
 - Admin promotes users to `operator` / `admin` server-side (no admin plugin; role is a plain user field).
@@ -111,10 +133,14 @@ Always returns `200` so the client can distinguish "API down" from "API up, DB d
 | `operator` | Everything a user can + manage doctors, slots, appointments, view `/api/analytics/operator` |
 | `admin` | Everything an operator can + user role management, payments oversight, `/api/analytics/admin` |
 
-### Session helper & middleware (`src/lib/session.ts`)
-- `getSession(req)` → `auth.api.getSession({ headers: fromNodeHeaders(req.headers) })`, returns `{ user, session } | null`.
-- `requireAuth` (any signed-in role), `requireRole("admin")`, `requireRole("operator", "admin")` — populate `req.user` / `req.session`; `401 UNAUTHORIZED` when unauthenticated, `403 FORBIDDEN` when the role is insufficient.
-- Types: `AuthSession`, `AuthUser` exported from `src/lib/auth.ts`; `req.user` includes `role`.
+### Auth middleware (`src/middleware/auth.ts`)
+- `getSession(req)` → `auth.api.getSession({ headers: fromNodeHeaders(req.headers) })` (session cookie or `Authorization: Bearer <set-auth-token>`), returns `{ user, session } | null`.
+- `resolveAuth(req)` → `{ user: PublicUser, session?, method: "session" | "jwt" } | null`:
+  - `Authorization: Bearer <a.b.c>` → verified with `auth.api.verifyJWT({ body: { token } })`; the user (role, profile, existence) is then loaded from MongoDB by `sub`, so role changes and deletions apply immediately even while a JWT is still unexpired. Invalid/expired/forged tokens → `null`.
+  - otherwise → Better Auth session (cookie or opaque bearer token).
+- `requireAuth` — any signed-in role; populates `req.user`, `req.session` (absent for JWT) and `req.authMethod`; `401 { error: { code: "UNAUTHORIZED", message: "Authentication required" } }`.
+- `requireRole("admin")`, `requireRole("operator", "admin")` — same as `requireAuth` plus role check; insufficient role → `403 { error: { code: "FORBIDDEN", message: "You do not have permission to perform this action" } }`.
+- `req.user` is the normalized `PublicUser`; `AuthSession` / `AuthUser` types are exported from `src/lib/auth.ts`.
 
 ### Admin seed (`src/db/seed-admin.ts`)
 - Runs automatically on server boot after the DB connects (non-fatal if DB is down) and standalone via `npm run seed:admin`.
@@ -127,11 +153,13 @@ Always returns `200` so the client can distinguish "API down" from "API up, DB d
 
 ### API conventions
 - JSON only. Body limit `1mb`. `x-powered-by` disabled; `trust proxy` enabled (Vercel).
-- Success responses return the resource or `{ data, meta }`; errors always return `{ error: { code, message } }` (Better Auth routes return Better Auth's own `{ code, message }` shape).
-- `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`.
+- Success responses return the resource or `{ data, meta }` (auth routes return `{ user }`); errors always return `{ error: { code, message, details? } }` (Better Auth routes return Better Auth's own `{ code, message }` shape).
+- `400` validation → `{ error: { code: "VALIDATION_ERROR", message, details } }`; malformed JSON → `INVALID_JSON`; payload > 1 MB → `413 PAYLOAD_TOO_LARGE`.
+- `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404` → `{ error: { code: "NOT_FOUND", message: "Route not found" } }`.
 - `500` → generic message in production; stack logged server-side only.
 - `/api/payments/webhook` is excluded from `express.json()` so it can verify Stripe signatures against the raw body.
-- All non-public, non-auth routes require a session and check role.
+- `/api/auth/me` and `/api/auth/profile` are registered before Better Auth's `/api/auth/*` catch-all; the profile route uses a route-level JSON parser.
+- All non-public, non-auth routes use `requireAuth` / `requireRole` from `src/middleware/auth.ts`.
 
 ### Build & run
 - `npm run dev` — tsx watch on `src/index.ts`

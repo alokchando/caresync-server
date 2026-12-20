@@ -70,6 +70,9 @@ export async function seedAdmin(db?: Db): Promise<SeedAdminResult> {
       emailVerified: true,
       image: null,
       role: "admin",
+      bio: "",
+      phone: "",
+      avatarUrl: "",
       createdAt: now,
       updatedAt: now,
     });

@@ -2,6 +2,7 @@ import { betterAuth } from "better-auth";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { toNodeHandler } from "better-auth/node";
+import { bearer, jwt } from "better-auth/plugins";
 import { env, isProduction } from "../config/env.js";
 import { getClient, getDbSync } from "../db/mongo.js";
 import {
@@ -44,6 +45,13 @@ export const auth = betterAuth({
   basePath: authBasePath,
   trustedOrigins: env.CLIENT_URL,
 
+  // `bearer`: accept `Authorization: Bearer <token>` (token from the
+  //   `set-auth-token` response header) as an alternative to the session cookie.
+  // `jwt`: issue short-lived JWTs via `GET /api/auth/token` (and the
+  //   `set-auth-jwt` header on get-session) that `requireAuth`/`requireRole`
+  //   verify through `auth.api.verifyJWT`.
+  plugins: [bearer(), jwt()],
+
   database: mongodbAdapter(getDbSync(), {
     client: getClient(),
     // Transactions require a replica set; local standalone mongod does not
@@ -76,6 +84,26 @@ export const auth = betterAuth({
         type: "string",
         required: false,
         defaultValue: DEFAULT_ROLE,
+        input: false,
+      },
+      // Editable through PATCH /api/auth/profile only (`input: false` keeps
+      // them out of Better Auth's generic update-user endpoint).
+      bio: {
+        type: "string",
+        required: false,
+        defaultValue: "",
+        input: false,
+      },
+      phone: {
+        type: "string",
+        required: false,
+        defaultValue: "",
+        input: false,
+      },
+      avatarUrl: {
+        type: "string",
+        required: false,
+        defaultValue: "",
         input: false,
       },
     },

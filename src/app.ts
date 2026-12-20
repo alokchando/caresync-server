@@ -2,6 +2,7 @@ import cors from "cors";
 import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import { clientOrigins, env, isProduction } from "./config/env.js";
 import { authBasePath, authHandler } from "./lib/auth.js";
+import { authRouter } from "./routes/auth.js";
 import { healthRouter } from "./routes/health.js";
 
 export const app = express();
@@ -26,9 +27,16 @@ app.use(
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
+    // Let the browser client read the bearer token / JWT returned by Better Auth.
+    exposedHeaders: ["set-auth-token", "set-auth-jwt"],
     maxAge: 86_400,
   }),
 );
+
+// Custom routes that live under `/api/auth` (GET /me, PATCH /profile). They
+// must be registered before Better Auth's catch-all handler below; the profile
+// route parses its own JSON body so the Better Auth handler keeps raw streams.
+app.use(authBasePath, authRouter);
 
 // Better Auth handles every `/api/auth/*` route itself (web-standard Request/
 // Response bridged to Node). It must run before `express.json()` because it
@@ -70,6 +78,20 @@ app.use((_req, res) => {
 const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
   if (res.headersSent) {
     next(error);
+    return;
+  }
+
+  const bodyError = error as { type?: unknown; status?: unknown };
+  if (bodyError?.type === "entity.parse.failed") {
+    res.status(400).json({
+      error: { code: "INVALID_JSON", message: "Request body must be valid JSON" },
+    });
+    return;
+  }
+  if (bodyError?.type === "entity.too.large") {
+    res.status(413).json({
+      error: { code: "PAYLOAD_TOO_LARGE", message: "Request body is too large" },
+    });
     return;
   }
 
