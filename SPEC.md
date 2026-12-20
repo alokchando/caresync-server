@@ -40,11 +40,13 @@ src/
   lib/validation.ts        # sendValidationError → 400 VALIDATION_ERROR { message, details[] }
   lib/regex.ts             # escapeRegex (literal matching for user input in MongoDB $regex)
   lib/stripe.ts            # Stripe SDK singleton, webhook secret guard, Checkout redirect URLs (STRIPE_SUCCESS_URL/CANCEL_URL)
+  lib/gemini.ts            # Google Gen AI (@google/genai) SDK singleton + GEMINI_API_KEY guard
   middleware/auth.ts       # getSession, resolveAuth, requireAuth (401), requireRole (403); session cookie / bearer token / JWT
   services/doctors.ts      # doctors collection: constants, indexes, upsert, listing/filter builder, admin moderation ops, DTOs
   services/slots.ts        # slots collection: indexes, create/update/delete with overlap checks, listing/filter, DTOs
   services/appointments.ts # appointments collection: atomic booking + active-slot unique index, status state machine, role-scoped listing
   services/payments.ts     # payments + payment_audits + stripe_webhook_events: Checkout sessions, webhook state machine, status sync, audit trail
+  services/triage.ts       # Gemini triage: prompt + structured JSON output, normalization, department doctor matching, disclaimer
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
@@ -56,6 +58,8 @@ src/
   routes/appointments.schemas.ts # Zod schemas for booking body, status transition body, list query
   routes/payments.ts       # POST /api/payments/checkout, POST /api/payments/webhook, success/fail/cancel/status sync, audit list, payment list/detail
   routes/payments.schemas.ts # Zod schemas for checkout body, payment refs, outcome body, list/audit queries
+  routes/ai.ts             # POST /api/ai/triage
+  routes/ai.schemas.ts     # Zod schema for the triage body (symptoms, history)
   routes/health.ts         # GET /api/health
 ```
 
@@ -326,6 +330,32 @@ Collections (indexes created at boot via `ensurePaymentIndexes()`):
 - **Audit list** — `GET /api/payments/audit` (`requireAuth`), newest first by default. Role scope: `user` sees their own payments' entries, `operator` sees entries where they are patient or doctor, `admin` sees all. Query filters: `paymentId`, `appointmentId`, `bookingRef`, `action`, `status`, `fromDate` / `toDate` (UTC calendar days on `createdAt`), `sort` (`newest` default, `oldest`), `page` (≥1, default 1), `limit` (1–100, default 20). Response: `{ data: PaymentAuditPublic[], meta }`. `GET /api/payments/:bookingRef/audit` returns the same envelope scoped to one payment (authorized via the payment).
 - **Listing / detail** — `GET /api/payments` (`requireAuth`, role-scoped like the audit list; filters `status`, `appointmentId`, `patientId`, `doctorId`, `bookingRef`, `date`/`fromDate`/`toDate`, `sort`, `page`, `limit`) → `{ data: PaymentPublic[], meta }`; `GET /api/payments/:bookingRef` → `{ payment }`.
 - Errors: `400 VALIDATION_ERROR`, `400 INVALID_ID`, `400 INVALID_BOOKING_REF`, `400 INVALID_SIGNATURE`, `400 INVALID_PAYLOAD`, `400 FEE_NOT_CONFIGURED`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 APPOINTMENT_NOT_FOUND` / `DOCTOR_NOT_FOUND` / `PAYMENT_NOT_FOUND`, `409 APPOINTMENT_NOT_PAYABLE` / `ALREADY_PAID` / `CHECKOUT_IN_PROGRESS`, `502 STRIPE_ERROR`, `503 STRIPE_NOT_CONFIGURED` / `STRIPE_WEBHOOK_NOT_CONFIGURED`.
+
+### AI triage — `POST /api/ai/triage` (`src/services/triage.ts`, `src/routes/ai.ts`, `src/routes/ai.schemas.ts`)
+- Authenticated (`requireAuth`; any role). Uses the official Google Gen AI SDK (`@google/genai`) with `GEMINI_API_KEY` / `GEMINI_MODEL`; missing key → `503 GEMINI_NOT_CONFIGURED`.
+- Body (non-strict, extra keys stripped):
+  - `symptoms`: string, trimmed, 3–2000 chars (required)
+  - `history`: string, trimmed, ≤ 2000 chars (optional; may be `""`)
+- Gemini is called via `ai.models.generateContent` with a system instruction that forbids diagnosis/prescribing and a JSON `responseSchema` forcing `{ summary, recommendedDepartment, urgency, redFlags[], nextSteps[] }`. User-supplied text is delimited and treated as untrusted intake data; output is validated/normalized server-side (unknown department → `General Medicine`, unknown urgency → `routine`, lists deduped/capped, emergency results always lead `nextSteps` with the emergency-services action). Upstream failure or invalid JSON → `502 GEMINI_ERROR` (details logged server-side only).
+- `recommendedDepartment` is always one of the 12 canonical `DEPARTMENTS`. Matching doctors come from the `doctors` collection: non-suspended, verified doctors in that department sorted by `experience_desc` (max 5); if no verified doctor exists in the department, non-suspended doctors in that department are returned instead (`meta.verifiedOnly: false`). Doctors use the `DoctorPublic` DTO.
+- Response `200`:
+```json
+{
+  "triage": {
+    "summary": "Chest discomfort with exertion; prompt evaluation is advised.",
+    "recommendedDepartment": "Cardiology",
+    "urgency": "urgent",
+    "redFlags": ["Chest pain on exertion"],
+    "nextSteps": ["Book an appointment with a Cardiology doctor.", "Seek urgent care if symptoms worsen."]
+  },
+  "doctors": [ /* DoctorPublic[] */ ],
+  "disclaimer": "This triage summary is generated by AI for informational purposes only and is not a medical diagnosis, treatment plan, or substitute for professional medical advice. Always consult a qualified healthcare provider about your symptoms. If you think you are experiencing a medical emergency, call your local emergency services or go to the nearest emergency department immediately.",
+  "meta": { "model": "gemini-2.0-flash", "doctorCount": 3, "verifiedOnly": true, "generatedAt": "2026-12-20T10:00:00.000Z" }
+}
+```
+- `urgency`: `emergency | urgent | routine | self-care`.
+- The `disclaimer` is a fixed server-side string and is always included in every successful response.
+- Errors: `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `502 GEMINI_ERROR`, `503 GEMINI_NOT_CONFIGURED`.
 
 ### Roles & access control
 - `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl`, `clinic` (default `""`, editable only via `PATCH /api/auth/profile`).

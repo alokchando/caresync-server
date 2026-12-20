@@ -15,6 +15,7 @@
     "seed:admin": "tsx src/scripts/seed-admin.ts"
   },
   "dependencies": {
+    "@google/genai": "^3.12.0",
     "better-auth": "^1.7.31",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
