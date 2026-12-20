@@ -40,7 +40,9 @@ const envSchema = z.object({
   MONGODB_URI: z.string().min(1, "MONGODB_URI is required"),
   MONGODB_DB: z.string().min(1).default("caresync"),
 
-  BETTER_AUTH_SECRET: optional(z.string().min(32)),
+  // Better Auth needs a signing secret to boot; Google keys are optional so
+  // email/password works before the OAuth client is provisioned.
+  BETTER_AUTH_SECRET: z.string().min(32, "BETTER_AUTH_SECRET must be at least 32 characters"),
   BETTER_AUTH_URL: optional(z.string().url()),
   GOOGLE_CLIENT_ID: optional(z.string().min(1)),
   GOOGLE_CLIENT_SECRET: optional(z.string().min(1)),

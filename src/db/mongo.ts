@@ -46,6 +46,16 @@ export async function getDb(): Promise<Db> {
   return client.db(env.MONGODB_DB);
 }
 
+/**
+ * Database handle without waiting for a connection.
+ *
+ * The MongoDB driver connects on first operation, so this is safe to hand to
+ * the Better Auth adapter at module load time.
+ */
+export function getDbSync(): Db {
+  return client.db(env.MONGODB_DB);
+}
+
 /** True when the client can reach the server (runs a `ping`). */
 export async function pingDb(): Promise<boolean> {
   try {

@@ -1,6 +1,7 @@
 import cors from "cors";
 import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import { clientOrigins, env, isProduction } from "./config/env.js";
+import { authBasePath, authHandler } from "./lib/auth.js";
 import { healthRouter } from "./routes/health.js";
 
 export const app = express();
@@ -28,6 +29,13 @@ app.use(
     maxAge: 86_400,
   }),
 );
+
+// Better Auth handles every `/api/auth/*` route itself (web-standard Request/
+// Response bridged to Node). It must run before `express.json()` because it
+// reads the raw request stream.
+app.all(`${authBasePath}/*`, (req, res, next) => {
+  authHandler(req, res).catch(next);
+});
 
 // Stripe webhooks need the raw body for signature verification, so the JSON
 // parser is mounted on every route except that one.
@@ -59,7 +67,12 @@ app.use((_req, res) => {
   });
 });
 
-const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
+const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
+  if (res.headersSent) {
+    next(error);
+    return;
+  }
+
   const message = error instanceof Error ? error.message : "Internal server error";
   const isCorsError = message.includes("not allowed by CORS");
 
