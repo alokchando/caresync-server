@@ -4,6 +4,8 @@ import { clientOrigins, env, isProduction } from "./config/env.js";
 import { authBasePath, authHandler } from "./lib/auth.js";
 import { HttpError } from "./lib/http-error.js";
 import { adminDoctorsRouter } from "./routes/admin-doctors.js";
+import { adminTransactionsRouter } from "./routes/admin-transactions.js";
+import { adminUsersRouter } from "./routes/admin-users.js";
 import { aiRouter } from "./routes/ai.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { appointmentsRouter } from "./routes/appointments.js";
@@ -78,6 +80,8 @@ if (!isProduction) {
 app.use("/api/health", healthRouter);
 app.use("/api/doctors", doctorsRouter);
 app.use("/api/admin/doctors", adminDoctorsRouter);
+app.use("/api/admin/transactions", adminTransactionsRouter);
+app.use("/api/admin/users", adminUsersRouter);
 app.use("/api/slots", slotsRouter);
 app.use("/api/appointments", appointmentsRouter);
 app.use("/api/payments", paymentsRouter);

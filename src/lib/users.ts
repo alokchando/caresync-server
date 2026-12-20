@@ -89,6 +89,24 @@ export async function findUserById(id: string): Promise<PublicUser | null> {
 }
 
 /**
+ * Admin-only role change on a user document. Returns the updated `PublicUser`
+ * or `null` when the id is invalid or the user does not exist.
+ */
+export async function updateUserRole(id: string, role: Role): Promise<PublicUser | null> {
+  const _id = parseObjectId(id);
+  if (!_id) return null;
+
+  const db = await getDb();
+  const updated = (await db.collection("user").findOneAndUpdate(
+    { _id },
+    { $set: { role, updatedAt: new Date() } },
+    { returnDocument: "after" },
+  )) as WithId<Document> | null;
+
+  return updated ? toPublicUser(updated) : null;
+}
+
+/**
  * Apply a validated profile patch to the user document. Only the keys present
  * in `updates` are written; `updatedAt` is always bumped.
  */

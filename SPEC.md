@@ -33,7 +33,7 @@ src/
   db/seed-admin.ts         # Idempotent admin seed (seedAdmin)
   scripts/seed-admin.ts    # CLI entry: npm run seed:admin
   lib/auth.ts              # Better Auth instance (+ bearer & jwt plugins), authHandler, AuthSession/AuthUser types
-  lib/users.ts             # PublicUser DTO, findUserById, updateUserProfile, toPublicUser
+  lib/users.ts             # PublicUser DTO, findUserById, updateUserProfile, updateUserRole, toPublicUser
   lib/password-policy.ts   # validatePasswordPolicy (min 6, 1 upper, 1 lower)
   lib/roles.ts             # ROLES, Role, DEFAULT_ROLE ("user"), toRole
   lib/http-error.ts        # HttpError(status, code, message, details?) rendered by the app error handler
@@ -47,12 +47,15 @@ src/
   services/appointments.ts # appointments collection: atomic booking + active-slot unique index, status state machine, role-scoped listing
   services/payments.ts     # payments + payment_audits + stripe_webhook_events: Checkout sessions, webhook state machine, status sync, audit trail
   services/triage.ts       # Gemini triage: prompt + structured JSON output, normalization, department doctor matching, disclaimer
-  services/analytics.ts    # operator analytics via MongoDB aggregation ($match/$group/$project): revenue, appointments, rating
+  services/analytics.ts    # operator + admin analytics via MongoDB aggregation ($match/$group/$project): revenue, appointments, rating, users, specialties
   types/express.d.ts       # req.user / req.session / req.authMethod augmentation
   routes/auth.ts           # GET /api/auth/me, PATCH /api/auth/profile
   routes/doctors.ts        # GET /api/doctors, GET|PUT /api/doctors/me, GET /api/doctors/:id
   routes/doctors.schemas.ts# Zod schemas for doctor profile, list query, admin moderation bodies
   routes/admin-doctors.ts  # GET /api/admin/doctors, PATCH verify/approve/reject/badge/suspend
+  routes/admin-transactions.ts # GET /api/admin/transactions (admin-wide payment listing)
+  routes/admin-users.ts    # PATCH /api/admin/users/:id/role
+  routes/admin-users.schemas.ts # Zod schema for the role update body
   routes/slots.ts          # GET /api/slots, POST /api/slots, PATCH|DELETE /api/slots/:id
   routes/slots.schemas.ts  # Zod schemas for slot create/update bodies and list query
   routes/appointments.ts   # GET|POST /api/appointments, PATCH /api/appointments/:id/status
@@ -61,7 +64,7 @@ src/
   routes/payments.schemas.ts # Zod schemas for checkout body, payment refs, outcome body, list/audit queries
   routes/ai.ts             # POST /api/ai/triage
   routes/ai.schemas.ts     # Zod schema for the triage body (symptoms, history)
-  routes/analytics.ts      # GET /api/analytics/operator
+  routes/analytics.ts      # GET /api/analytics/operator, GET /api/analytics/admin
   routes/health.ts         # GET /api/health
 ```
 
@@ -381,11 +384,53 @@ Collections (indexes created at boot via `ensurePaymentIndexes()`):
 ```
 - Empty data returns zeros (`avgRating: null`) rather than an error. Errors: `401 UNAUTHORIZED`, `403 FORBIDDEN`.
 
+### Admin analytics — `GET /api/analytics/admin` (`src/services/analytics.ts`, `src/routes/analytics.ts`)
+- `requireRole("admin")`: unauthenticated → `401 UNAUTHORIZED`, `user`/`operator` → `403 FORBIDDEN`.
+- Platform-wide metrics via MongoDB aggregation pipelines (`$match` → `$group` → `$project`, run in parallel):
+  - **Revenue** (`payments`): all-time `revenue` = sum of `amount` (cents) over `status: "paid"` converted to USD (rounded to 2 decimals) + `paidCount`; `revenueThisMonth` = same sum restricted to paid payments whose `paidAt` falls in the current UTC month.
+  - **Users** (Better Auth `user` collection): `users` = total accounts; `usersByRole` = counts per role (`user`, `operator`, `admin`); missing or unknown stored roles are counted as `user`.
+  - **Appointments** (`appointments`): `activeBookings` = status `pending | confirmed | in-progress`; `totalAppointments`; `completedAppointments` = status `completed`.
+  - **Top specialties** (`appointments` joined to `doctors` via `appointments.doctorId → doctors.userId`): grouped by doctor `department` (missing doctor profile → `Unassigned`), returning the top 5 departments sorted by appointment count desc (ties: completed desc, department asc). Each item is `{ department, appointments, completed }`.
+- Response `200`:
+```json
+{
+  "revenue": 4820.75,
+  "revenueThisMonth": 640.5,
+  "paidCount": 41,
+  "users": 128,
+  "usersByRole": { "user": 116, "operator": 10, "admin": 2 },
+  "activeBookings": 9,
+  "totalAppointments": 164,
+  "completedAppointments": 121,
+  "topSpecialties": [
+    { "department": "Cardiology", "appointments": 34, "completed": 27 },
+    { "department": "General Medicine", "appointments": 29, "completed": 22 }
+  ],
+  "currency": "usd",
+  "month": "2026-12"
+}
+```
+- Empty data returns zeros and `topSpecialties: []`. Errors: `401 UNAUTHORIZED`, `403 FORBIDDEN`.
+
+### Admin transactions — `GET /api/admin/transactions` (`src/routes/admin-transactions.ts`)
+- `requireRole("admin")`: unauthenticated → `401 UNAUTHORIZED`, `user`/`operator` → `403 FORBIDDEN`.
+- Lists all payments/transactions across the platform (no patient/doctor scoping), newest first by default. Query filters are the same as `GET /api/payments` (validated by `paymentListQuerySchema`): `status` (`pending | paid | failed | cancelled | expired`), `appointmentId`, `patientId`, `doctorId`, `bookingRef`, `date` or `fromDate`/`toDate` (UTC calendar days, not both), `sort` (`newest` default, `oldest`), `page` (≥1, default 1), `limit` (1–100, default 20).
+- Response `200`: `{ data: PaymentPublic[], meta }`; `meta` = `{ total, page, limit, totalPages, hasNextPage, hasPreviousPage }`. `PaymentPublic.amount` is in cents (same DTO as `GET /api/payments`).
+- Errors: `400 VALIDATION_ERROR`, `401 UNAUTHORIZED`, `403 FORBIDDEN`.
+
+### Admin user role management — `PATCH /api/admin/users/:id/role` (`src/routes/admin-users.ts`, `src/routes/admin-users.schemas.ts`, `src/lib/users.ts`)
+- `requireRole("admin")`: unauthenticated → `401 UNAUTHORIZED`, `user`/`operator` → `403 FORBIDDEN`.
+- Body (strict; extra keys rejected): `{ role: "user" | "operator" | "admin" }`.
+- `:id` must be a 24-character hex ObjectId (`400 INVALID_ID` otherwise); unknown user → `404 USER_NOT_FOUND`.
+- Admins cannot change their own role → `409 CANNOT_MODIFY_OWN_ROLE` (prevents self-demotion lockout).
+- Updates the user's `role` and `updatedAt` in MongoDB (`user` collection) and returns `200 { user: PublicUser }`. The new role takes effect immediately on subsequent requests (JWT auth reloads the user from MongoDB).
+- Errors: `400 VALIDATION_ERROR`, `400 INVALID_ID`, `401 UNAUTHORIZED`, `403 FORBIDDEN`, `404 USER_NOT_FOUND`, `409 CANNOT_MODIFY_OWN_ROLE`.
+
 ### Roles & access control
 - `role` is a Better Auth user `additionalFields` entry: `type: "string"`, `defaultValue: "user"`, `input: false` (clients cannot set or escalate it at sign-up), `required: false`. Same for profile fields `bio`, `phone`, `avatarUrl`, `clinic` (default `""`, editable only via `PATCH /api/auth/profile`).
 - Valid values: `user | operator | admin` (`src/lib/roles.ts`). Unknown stored values are treated as `user`.
 - Every new email/password or Google user gets `role: "user"`.
-- Admin promotes users to `operator` / `admin` server-side (no admin plugin; role is a plain user field).
+- Admin promotes users to `operator` / `admin` server-side via `PATCH /api/admin/users/:id/role` (no admin plugin; role is a plain user field).
 
 | Role | Capabilities |
 | --- | --- |
