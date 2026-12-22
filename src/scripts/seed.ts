@@ -433,11 +433,20 @@ export async function seedAll(): Promise<SeedSummary> {
           date,
           startTime: time.startTime,
           endTime: time.endTime,
+          fee: spec.fee,
+          mode: time.startTime < "12:00" ? "in-person" : "online",
           isBooked: false,
           createdAt: now,
           updatedAt: now,
         };
         const result = await slots.updateOne({ _id }, { $setOnInsert: doc }, { upsert: true });
+        // Backfill fee/mode on older seeded slots without overwriting edits.
+        if (result.matchedCount > 0) {
+          await slots.updateOne(
+            { _id, $or: [{ fee: { $exists: false } }, { mode: { $exists: false } }] },
+            { $set: { fee: spec.fee, mode: doc.mode } },
+          );
+        }
         availableSlotsCreated += result.upsertedCount;
       }
     }
@@ -569,11 +578,19 @@ export async function seedAll(): Promise<SeedSummary> {
       date: tx.date,
       startTime: tx.startTime,
       endTime: tx.endTime,
+      fee: doctorSpec.fee,
+      mode: tx.startTime < "12:00" ? "in-person" : "online",
       isBooked: true,
       createdAt: tx.createdAt,
       updatedAt: tx.paidAt ?? tx.failedAt ?? now,
     };
-    await slots.updateOne({ _id: slotId }, { $setOnInsert: slotDoc }, { upsert: true });
+    const slotResult = await slots.updateOne({ _id: slotId }, { $setOnInsert: slotDoc }, { upsert: true });
+    if (slotResult.matchedCount > 0) {
+      await slots.updateOne(
+        { _id: slotId, $or: [{ fee: { $exists: false } }, { mode: { $exists: false } }] },
+        { $set: { fee: doctorSpec.fee, mode: slotDoc.mode } },
+      );
+    }
 
     const appointmentId = seedId(`appointment:${tx.key}`);
     const completedAt = tx.paymentStatus === "paid" ? tx.paidAt : null;

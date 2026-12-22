@@ -10,6 +10,10 @@ export const SLOTS_COLLECTION = "slots";
 export const SLOT_SORTS = ["date_time_asc", "date_time_desc", "newest"] as const;
 export type SlotSort = (typeof SLOT_SORTS)[number];
 
+/** Consultation mode for a slot. Mirrors the specialist profile selector. */
+export const SLOT_MODES = ["in-person", "online"] as const;
+export type SlotMode = (typeof SLOT_MODES)[number];
+
 /**
  * A bookable consultation window for one doctor on one calendar date.
  * Dates are `YYYY-MM-DD` and times are 24-hour `HH:mm` strings so intervals
@@ -24,6 +28,10 @@ export interface SlotDocument {
   startTime: string;
   /** Exclusive end of the interval: adjacent slots (10:00-10:30, 10:30-11:00) do not overlap. */
   endTime: string;
+  /** Consultation fee in USD (whole units) for this slot. */
+  fee: number;
+  /** In-person clinic visit or online video consultation. */
+  mode: SlotMode;
   isBooked: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -37,6 +45,8 @@ export interface SlotPublic {
   date: string;
   startTime: string;
   endTime: string;
+  fee: number;
+  mode: SlotMode;
   isBooked: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -49,12 +59,16 @@ export interface CreateSlotInput {
   date: string;
   startTime: string;
   endTime: string;
+  fee?: number;
+  mode?: SlotMode;
 }
 
 export interface UpdateSlotInput {
   date?: string;
   startTime?: string;
   endTime?: string;
+  fee?: number;
+  mode?: SlotMode;
 }
 
 export interface SlotListFilters {
@@ -116,6 +130,9 @@ export function toPublicSlot(doc: SlotDocument): SlotPublic {
     date: doc.date,
     startTime: doc.startTime,
     endTime: doc.endTime,
+    // Older slot documents may predate fee/mode; expose safe defaults.
+    fee: typeof doc.fee === "number" && Number.isFinite(doc.fee) ? doc.fee : 0,
+    mode: doc.mode === "online" ? "online" : "in-person",
     isBooked: doc.isBooked === true,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
@@ -192,6 +209,8 @@ export async function createSlot(input: CreateSlotInput): Promise<SlotPublic> {
     date: input.date,
     startTime: input.startTime,
     endTime: input.endTime,
+    fee: input.fee ?? 0,
+    mode: input.mode ?? "in-person",
     isBooked: false,
     createdAt: now,
     updatedAt: now,
@@ -223,6 +242,9 @@ export async function updateSlot(
   const date = input.date ?? slot.date;
   const startTime = input.startTime ?? slot.startTime;
   const endTime = input.endTime ?? slot.endTime;
+  const fee =
+    input.fee ?? (typeof slot.fee === "number" && Number.isFinite(slot.fee) ? slot.fee : 0);
+  const mode: SlotMode = input.mode ?? (slot.mode === "online" ? "online" : "in-person");
   if (endTime <= startTime) throw invalidRange();
 
   const conflict = await findOverlap(slot.doctorId, date, startTime, endTime, slot._id);
@@ -230,7 +252,7 @@ export async function updateSlot(
 
   const updated = await slots.findOneAndUpdate(
     { _id },
-    { $set: { date, startTime, endTime, updatedAt: new Date() } },
+    { $set: { date, startTime, endTime, fee, mode, updatedAt: new Date() } },
     { returnDocument: "after" },
   );
   if (!updated) throw new HttpError(404, "SLOT_NOT_FOUND", "Slot not found");

@@ -59,8 +59,8 @@ slotsRouter.get("/", async (req, res, next) => {
 
 /**
  * POST /api/slots — operator only.
- * Body: { date, startTime, endTime }. doctorId/doctorName/clinic are injected
- * from the session. Overlapping ranges for the same doctor → 409 SLOT_OVERLAP.
+ * Body: { date, startTime, endTime, fee?, mode? }. doctorId/doctorName/clinic
+ * are injected from the session. Overlapping ranges for the same doctor → 409 SLOT_OVERLAP.
  */
 slotsRouter.post("/", requireOperator, async (req, res, next) => {
   try {
@@ -95,7 +95,7 @@ slotsRouter.post("/", requireOperator, async (req, res, next) => {
 
 /**
  * PATCH /api/slots/:id — operator (own slots) or admin.
- * Body: any of { date, startTime, endTime }. Overlap is re-checked → 409 SLOT_OVERLAP.
+ * Body: any of { date, startTime, endTime, fee, mode }. Overlap is re-checked → 409 SLOT_OVERLAP.
  */
 slotsRouter.patch("/:id", requireOperator, async (req, res, next) => {
   try {
