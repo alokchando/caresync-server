@@ -122,6 +122,9 @@ export const auth = betterAuth({
   },
 
   advanced: {
+    // Production is always HTTPS (client and API are on separate Vercel
+    // domains), so use the secure cookie prefix there regardless of BETTER_AUTH_URL.
+    useSecureCookies: isProduction,
     defaultCookieAttributes: {
       httpOnly: true,
       // The client and API live on separate Vercel domains in production, so

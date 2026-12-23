@@ -37,22 +37,36 @@ export const appointmentCreateBodySchema = z.object({
 /**
  * Body for `PATCH /api/appointments/:id/status`.
  * Not strict: non-status fields (ids, dates, `isActive`, etc.) are stripped.
- * `status` must be supplied; `notes` and `prescription` are only writable by
- * the attending doctor or an admin (enforced in the service).
+ * `status` is optional when saving clinical fields (`notes` / `prescription`),
+ * which are only writable by the attending doctor or an admin (enforced in the
+ * service). At least one of the three fields must be supplied.
  */
-export const appointmentStatusBodySchema = z.object({
-  status: z.enum(APPOINTMENT_STATUSES, {
-    errorMap: () => ({
-      message: `Status must be one of: ${APPOINTMENT_STATUSES.join(", ")}`,
-    }),
-  }),
-  notes: z.string().trim().max(2000, "Notes must be at most 2000 characters").optional(),
-  prescription: z
-    .string()
-    .trim()
-    .max(2000, "Prescription must be at most 2000 characters")
-    .optional(),
-});
+export const appointmentStatusBodySchema = z
+  .object({
+    status: z
+      .enum(APPOINTMENT_STATUSES, {
+        errorMap: () => ({
+          message: `Status must be one of: ${APPOINTMENT_STATUSES.join(", ")}`,
+        }),
+      })
+      .optional(),
+    notes: z.string().trim().max(2000, "Notes must be at most 2000 characters").optional(),
+    prescription: z
+      .string()
+      .trim()
+      .max(2000, "Prescription must be at most 2000 characters")
+      .optional(),
+  })
+  .refine(
+    (data) =>
+      data.status !== undefined ||
+      data.notes !== undefined ||
+      data.prescription !== undefined,
+    {
+      message: "Provide at least one field to update: status, notes or prescription",
+      path: ["status"],
+    },
+  );
 
 /** Query for `GET /api/appointments`. Blank params are treated as omitted. */
 export const appointmentListQuerySchema = z

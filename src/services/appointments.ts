@@ -100,7 +100,7 @@ export interface CreateAppointmentInput {
 }
 
 export interface UpdateAppointmentStatusInput {
-  status: AppointmentStatus;
+  status?: AppointmentStatus;
   notes?: string;
   prescription?: string;
 }
@@ -317,6 +317,8 @@ export async function updateAppointmentStatus(
 
   const appointments = await collection();
   const next = input.status;
+  const hasClinicalUpdate =
+    input.notes !== undefined || input.prescription !== undefined;
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const appointment = await appointments.findOne({ _id });
@@ -344,17 +346,37 @@ export async function updateAppointmentStatus(
           `An appointment that is ${appointment.status} can no longer be cancelled by the patient`,
         );
       }
-      if (input.notes !== undefined || input.prescription !== undefined) {
+      if (hasClinicalUpdate) {
         throw new HttpError(
           403,
           "FORBIDDEN",
           "Only the attending doctor or an admin can update notes or prescription",
         );
       }
-    } else if (
-      next === appointment.status ||
-      !APPOINTMENT_TRANSITIONS[appointment.status].includes(next)
-    ) {
+    } else if (appointment.status === "cancelled") {
+      throw new HttpError(
+        409,
+        "INVALID_STATUS_TRANSITION",
+        "Cancelled appointments can no longer be updated",
+      );
+    } else if (next === undefined) {
+      if (!hasClinicalUpdate) {
+        throw new HttpError(
+          400,
+          "VALIDATION_ERROR",
+          "Provide at least one field to update: status, notes or prescription",
+          [{ path: "status", message: "Provide status, notes or prescription" }],
+        );
+      }
+    } else if (next !== appointment.status && !APPOINTMENT_TRANSITIONS[appointment.status].includes(next)) {
+      const allowed = APPOINTMENT_TRANSITIONS[appointment.status];
+      const detail = allowed.length > 0 ? ` (allowed: ${allowed.join(", ")})` : "";
+      throw new HttpError(
+        409,
+        "INVALID_STATUS_TRANSITION",
+        `Cannot change appointment status from ${appointment.status} to ${next}${detail}`,
+      );
+    } else if (next === appointment.status && !hasClinicalUpdate) {
       const allowed = APPOINTMENT_TRANSITIONS[appointment.status];
       const detail = allowed.length > 0 ? ` (allowed: ${allowed.join(", ")})` : "";
       throw new HttpError(
@@ -364,6 +386,8 @@ export async function updateAppointmentStatus(
       );
     }
 
+    const targetStatus: AppointmentStatus = next ?? appointment.status;
+    const isTransition = targetStatus !== appointment.status;
     const now = new Date();
     const update: {
       status: AppointmentStatus;
@@ -374,12 +398,12 @@ export async function updateAppointmentStatus(
       notes?: string;
       prescription?: string;
     } = {
-      status: next,
-      isActive: isActiveStatus(next),
+      status: targetStatus,
+      isActive: isActiveStatus(targetStatus),
       updatedAt: now,
     };
-    if (next === "completed") update.completedAt = now;
-    if (next === "cancelled") update.cancelledAt = now;
+    if (isTransition && targetStatus === "completed") update.completedAt = now;
+    if (isTransition && targetStatus === "cancelled") update.cancelledAt = now;
     if (input.notes !== undefined) update.notes = input.notes;
     if (input.prescription !== undefined) update.prescription = input.prescription;
 
@@ -390,7 +414,7 @@ export async function updateAppointmentStatus(
     );
 
     if (updated) {
-      if (next === "cancelled") {
+      if (isTransition && targetStatus === "cancelled") {
         // A cancelled appointment no longer occupies its slot; free it so the
         // operator can edit/delete/reuse it and patients can book it again.
         const db = await getDb();

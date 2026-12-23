@@ -25,17 +25,20 @@ const envSchema = z.object({
   ),
 
   SERVER_URL: z.string().url().default("http://localhost:4000"),
-  CLIENT_URL: z
-    .string()
-    .min(1, "CLIENT_URL is required")
-    .default("http://localhost:3000")
-    .transform((value) =>
-      value
-        .split(",")
-        .map((origin) => origin.trim())
-        .filter(Boolean),
-    )
-    .pipe(z.array(z.string().url()).min(1)),
+  CLIENT_URL: z.preprocess(
+    emptyToUndefined,
+    z
+      .string()
+      .min(1, "CLIENT_URL is required")
+      .default("http://localhost:3000")
+      .transform((value) =>
+        value
+          .split(",")
+          .map((origin) => origin.trim().replace(/\/+$/, ""))
+          .filter(Boolean),
+      )
+      .pipe(z.array(z.string().url()).min(1)),
+  ),
 
   MONGODB_URI: z.string().min(1, "MONGODB_URI is required"),
   MONGODB_DB: z.string().min(1).default("caresync"),

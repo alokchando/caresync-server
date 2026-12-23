@@ -92,7 +92,8 @@ appointmentsRouter.post("/", requireAuth, async (req, res, next) => {
 /**
  * PATCH /api/appointments/:id/status — state transition with optional
  * `notes` / `prescription` (attending doctor or admin only).
- * Body: { status, notes?, prescription? }.
+ * Body: { status?, notes?, prescription? }. `status` may be omitted to save
+ * clinical notes without changing the appointment's current status.
  */
 appointmentsRouter.patch("/:id/status", requireAuth, async (req, res, next) => {
   try {
