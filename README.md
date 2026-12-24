@@ -90,7 +90,7 @@ Copy `.env.example` to `.env`. `MONGODB_URI` and `BETTER_AUTH_SECRET` are requir
 | `STRIPE_SUCCESS_URL` | no | `<CLIENT_URL>/payments/success?session_id={CHECKOUT_SESSION_ID}` | Checkout success redirect |
 | `STRIPE_CANCEL_URL` | no | `<CLIENT_URL>/payments/cancel?session_id={CHECKOUT_SESSION_ID}` | Checkout cancel redirect |
 | `GEMINI_API_KEY` | no | — | Enables `POST /api/ai/triage` |
-| `GEMINI_MODEL` | no | `gemini-2.0-flash` | Gemini model id |
+| `GEMINI_MODEL` | no | `gemini-3.8-flash` | Gemini model id (read from `GEMINI_MODEL`; fallback used only when unset or blank) |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | no | `admin@gmail.com` / `12345678` | Seeded admin credentials |
 
 Never commit `.env`. Configure the same variables in the Vercel project settings for deployments.

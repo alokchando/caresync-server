@@ -1,6 +1,10 @@
 import { Type } from "@google/genai";
-import { env } from "../config/env.js";
-import { geminiErrorMessage, getGemini, isGeminiConfigured } from "../lib/gemini.js";
+import {
+  geminiErrorMessage,
+  getGemini,
+  getGeminiModel,
+  isGeminiConfigured,
+} from "../lib/gemini.js";
 import { HttpError } from "../lib/http-error.js";
 import {
   DEPARTMENTS,
@@ -175,11 +179,12 @@ function normalizeTriagePayload(raw: unknown): TriageResult {
 
 async function generateTriage(input: TriageInput): Promise<TriageResult> {
   const ai = getGemini();
+  const model = getGeminiModel();
 
   let text: string | undefined;
   try {
     const response = await ai.models.generateContent({
-      model: env.GEMINI_MODEL,
+      model,
       contents: buildUserPrompt(input),
       config: {
         systemInstruction: SYSTEM_INSTRUCTION,
@@ -191,7 +196,10 @@ async function generateTriage(input: TriageInput): Promise<TriageResult> {
     });
     text = response.text?.trim();
   } catch (error) {
-    console.error("[ai] Gemini triage request failed:", geminiErrorMessage(error));
+    console.error(
+      "[ai] Gemini triage request failed:",
+      JSON.stringify({ model, error: geminiErrorMessage(error) }),
+    );
     throw new HttpError(
       502,
       "GEMINI_ERROR",
@@ -265,7 +273,7 @@ export async function runTriage(input: TriageInput): Promise<TriageResponse> {
     doctors,
     disclaimer: TRIAGE_DISCLAIMER,
     meta: {
-      model: env.GEMINI_MODEL,
+      model: getGeminiModel(),
       doctorCount: doctors.length,
       verifiedOnly,
       generatedAt: new Date().toISOString(),

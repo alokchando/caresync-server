@@ -58,7 +58,7 @@ const envSchema = z.object({
   STRIPE_CANCEL_URL: optional(z.string().url()),
 
   GEMINI_API_KEY: optional(z.string().min(1)),
-  GEMINI_MODEL: z.string().min(1).default("gemini-2.0-flash"),
+  GEMINI_MODEL: optional(z.string().trim().min(1)),
 
   ADMIN_EMAIL: z.string().email().default("admin@gmail.com"),
   ADMIN_PASSWORD: z.string().min(8).default("12345678"),
