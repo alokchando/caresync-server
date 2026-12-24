@@ -69,8 +69,11 @@ async function createAuth() {
 
     // Store OAuth state in MongoDB instead of a browser cookie so the state
     // survives the cross-domain Vercel deploy (client and API on separate hosts).
+    // Skip the legacy state-cookie comparison because the cookie is not reliably
+    // sent/accepted across the client/API domains.
     account: {
       storeStateStrategy: "database",
+      skipStateCookieCheck: true,
     },
 
     emailAndPassword: {
