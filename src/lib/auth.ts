@@ -67,6 +67,12 @@ async function createAuth() {
       transaction: false,
     }),
 
+    // Store OAuth state in MongoDB instead of a browser cookie so the state
+    // survives the cross-domain Vercel deploy (client and API on separate hosts).
+    account: {
+      storeStateStrategy: "database",
+    },
+
     emailAndPassword: {
       enabled: true,
       minPasswordLength: PASSWORD_MIN_LENGTH,
@@ -133,14 +139,17 @@ async function createAuth() {
       // Production is always HTTPS (client and API are on separate Vercel
       // domains), so use the secure cookie prefix there regardless of BETTER_AUTH_URL.
       useSecureCookies: isProduction,
-      defaultCookieAttributes: {
-        httpOnly: true,
-        // The client and API live on separate Vercel domains in production, so
-        // the session cookie must survive cross-site requests.
-        sameSite: isProduction ? "none" : "lax",
-        secure: isProduction,
-        path: "/",
-      },
+      defaultCookieAttributes: isProduction
+        ? {
+            sameSite: "none",
+            secure: true,
+            httpOnly: true,
+          }
+        : {
+            sameSite: "lax",
+            secure: false,
+            httpOnly: true,
+          },
     },
 
     hooks: {
