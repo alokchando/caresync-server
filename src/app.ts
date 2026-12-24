@@ -1,7 +1,7 @@
 import cors from "cors";
 import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import { clientOrigins, env, isProduction } from "./config/env.js";
-import { authBasePath, authHandler } from "./lib/auth.js";
+import { authBasePath, getAuthHandler } from "./lib/auth.js";
 import { HttpError } from "./lib/http-error.js";
 import { adminDoctorsRouter } from "./routes/admin-doctors.js";
 import { adminTransactionsRouter } from "./routes/admin-transactions.js";
@@ -52,8 +52,13 @@ app.use(authBasePath, authRouter);
 // Better Auth handles every `/api/auth/*` route itself (web-standard Request/
 // Response bridged to Node). It must run before `express.json()` because it
 // reads the raw request stream.
-app.all(`${authBasePath}/*`, (req, res, next) => {
-  authHandler(req, res).catch(next);
+app.all(`${authBasePath}/*`, async (req, res, next) => {
+  try {
+    const handler = await getAuthHandler();
+    await handler(req, res);
+  } catch (error) {
+    next(error);
+  }
 });
 
 // Stripe webhooks need the raw body for signature verification, so the JSON

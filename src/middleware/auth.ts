@@ -1,6 +1,6 @@
 import { fromNodeHeaders } from "better-auth/node";
 import type { NextFunction, Request, RequestHandler, Response } from "express";
-import { auth, type AuthSession } from "../lib/auth.js";
+import { getAuth, type AuthSession } from "../lib/auth.js";
 import type { Role } from "../lib/roles.js";
 import { findUserById, toPublicUser, type PublicUser } from "../lib/users.js";
 
@@ -28,12 +28,14 @@ export function getBearerToken(req: Request): string | null {
  * plugin, token from the `set-auth-token` response header).
  */
 export async function getSession(req: Request): Promise<AuthSession | null> {
+  const auth = await getAuth();
   return auth.api.getSession({ headers: fromNodeHeaders(req.headers) });
 }
 
 /** Verify a Better Auth JWT (from `GET /api/auth/token`) and load the current user. */
 async function authenticateJwt(token: string): Promise<RequestAuth | null> {
   try {
+    const auth = await getAuth();
     const result = await auth.api.verifyJWT({ body: { token } });
     const payload = result.payload;
     const userId = payload && typeof payload.sub === "string" ? payload.sub : null;

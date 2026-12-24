@@ -3,8 +3,9 @@ import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { toNodeHandler } from "better-auth/node";
 import { bearer, jwt } from "better-auth/plugins";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { env, isProduction } from "../config/env.js";
-import { getClient, getDbSync } from "../db/mongo.js";
+import { getClient, getDb } from "../db/mongo.js";
 import {
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
@@ -38,124 +39,172 @@ const PASSWORD_POLICY_FIELDS = {
   "/set-password": "newPassword",
 } as const satisfies Record<string, "password" | "newPassword">;
 
-export const auth = betterAuth({
-  appName: "CareSync",
-  secret: env.BETTER_AUTH_SECRET,
-  baseURL: authBaseURL,
-  basePath: authBasePath,
-  trustedOrigins: env.CLIENT_URL,
+async function createAuth() {
+  // Await the shared cached connection/database before building the adapter.
+  // Creating it from a pre-connect handle can leave Better Auth holding a
+  // client whose topology is closed in serverless environments.
+  const db = await getDb();
+  const client = getClient();
 
-  // `bearer`: accept `Authorization: Bearer <token>` (token from the
-  //   `set-auth-token` response header) as an alternative to the session cookie.
-  // `jwt`: issue short-lived JWTs via `GET /api/auth/token` (and the
-  //   `set-auth-jwt` header on get-session) that `requireAuth`/`requireRole`
-  //   verify through `auth.api.verifyJWT`.
-  plugins: [bearer(), jwt()],
+  return betterAuth({
+    appName: "CareSync",
+    secret: env.BETTER_AUTH_SECRET,
+    baseURL: authBaseURL,
+    basePath: authBasePath,
+    trustedOrigins: env.CLIENT_URL,
 
-  database: mongodbAdapter(getDbSync(), {
-    client: getClient(),
-    // Transactions require a replica set; local standalone mongod does not
-    // support them, so Better Auth runs its multi-step writes sequentially.
-    transaction: false,
-  }),
+    // `bearer`: accept `Authorization: Bearer <token>` (token from the
+    //   `set-auth-token` response header) as an alternative to the session cookie.
+    // `jwt`: issue short-lived JWTs via `GET /api/auth/token` (and the
+    //   `set-auth-jwt` header on get-session) that `requireAuth`/`requireRole`
+    //   verify through `auth.api.verifyJWT`.
+    plugins: [bearer(), jwt()],
 
-  emailAndPassword: {
-    enabled: true,
-    minPasswordLength: PASSWORD_MIN_LENGTH,
-    maxPasswordLength: PASSWORD_MAX_LENGTH,
-    autoSignIn: true,
-    requireEmailVerification: false,
-  },
-
-  socialProviders: googleOAuthEnabled
-    ? {
-        google: {
-          clientId: env.GOOGLE_CLIENT_ID as string,
-          clientSecret: env.GOOGLE_CLIENT_SECRET as string,
-        },
-      }
-    : {},
-
-  user: {
-    additionalFields: {
-      // Patients self-register as "user". `input: false` keeps the field out
-      // of sign-up payloads so nobody can grant themselves a higher role.
-      role: {
-        type: "string",
-        required: false,
-        defaultValue: DEFAULT_ROLE,
-        input: false,
-      },
-      // Editable through PATCH /api/auth/profile only (`input: false` keeps
-      // them out of Better Auth's generic update-user endpoint).
-      bio: {
-        type: "string",
-        required: false,
-        defaultValue: "",
-        input: false,
-      },
-      phone: {
-        type: "string",
-        required: false,
-        defaultValue: "",
-        input: false,
-      },
-      avatarUrl: {
-        type: "string",
-        required: false,
-        defaultValue: "",
-        input: false,
-      },
-      // Operator's clinic name; injected into slots they create.
-      clinic: {
-        type: "string",
-        required: false,
-        defaultValue: "",
-        input: false,
-      },
-    },
-  },
-
-  session: {
-    expiresIn: 60 * 60 * 24 * 7, // 7 days
-    updateAge: 60 * 60 * 24, // refresh the sliding expiry once per day
-  },
-
-  advanced: {
-    // Production is always HTTPS (client and API are on separate Vercel
-    // domains), so use the secure cookie prefix there regardless of BETTER_AUTH_URL.
-    useSecureCookies: isProduction,
-    defaultCookieAttributes: {
-      httpOnly: true,
-      // The client and API live on separate Vercel domains in production, so
-      // the session cookie must survive cross-site requests.
-      sameSite: isProduction ? "none" : "lax",
-      secure: isProduction,
-      path: "/",
-    },
-  },
-
-  hooks: {
-    before: createAuthMiddleware(async (ctx) => {
-      const field = PASSWORD_POLICY_FIELDS[ctx.path as keyof typeof PASSWORD_POLICY_FIELDS];
-      if (!field) return;
-
-      const body = ctx.body as Record<string, unknown> | undefined;
-      const password = body?.[field];
-      if (typeof password !== "string") return;
-
-      const message = validatePasswordPolicy(password);
-      if (message) {
-        throw new APIError("BAD_REQUEST", { code: "INVALID_PASSWORD", message });
-      }
+    database: mongodbAdapter(db, {
+      client,
+      // Transactions require a replica set; local standalone mongod does not
+      // support them, so Better Auth runs its multi-step writes sequentially.
+      transaction: false,
     }),
-  },
 
-  telemetry: { enabled: false },
-});
+    emailAndPassword: {
+      enabled: true,
+      minPasswordLength: PASSWORD_MIN_LENGTH,
+      maxPasswordLength: PASSWORD_MAX_LENGTH,
+      autoSignIn: true,
+      requireEmailVerification: false,
+    },
+
+    socialProviders: googleOAuthEnabled
+      ? {
+          google: {
+            clientId: env.GOOGLE_CLIENT_ID as string,
+            clientSecret: env.GOOGLE_CLIENT_SECRET as string,
+          },
+        }
+      : {},
+
+    user: {
+      additionalFields: {
+        // Patients self-register as "user". `input: false` keeps the field out
+        // of sign-up payloads so nobody can grant themselves a higher role.
+        role: {
+          type: "string",
+          required: false,
+          defaultValue: DEFAULT_ROLE,
+          input: false,
+        },
+        // Editable through PATCH /api/auth/profile only (`input: false` keeps
+        // them out of Better Auth's generic update-user endpoint).
+        bio: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: false,
+        },
+        phone: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: false,
+        },
+        avatarUrl: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: false,
+        },
+        // Operator's clinic name; injected into slots they create.
+        clinic: {
+          type: "string",
+          required: false,
+          defaultValue: "",
+          input: false,
+        },
+      },
+    },
+
+    session: {
+      expiresIn: 60 * 60 * 24 * 7, // 7 days
+      updateAge: 60 * 60 * 24, // refresh the sliding expiry once per day
+    },
+
+    advanced: {
+      // Production is always HTTPS (client and API are on separate Vercel
+      // domains), so use the secure cookie prefix there regardless of BETTER_AUTH_URL.
+      useSecureCookies: isProduction,
+      defaultCookieAttributes: {
+        httpOnly: true,
+        // The client and API live on separate Vercel domains in production, so
+        // the session cookie must survive cross-site requests.
+        sameSite: isProduction ? "none" : "lax",
+        secure: isProduction,
+        path: "/",
+      },
+    },
+
+    hooks: {
+      before: createAuthMiddleware(async (ctx) => {
+        const field = PASSWORD_POLICY_FIELDS[ctx.path as keyof typeof PASSWORD_POLICY_FIELDS];
+        if (!field) return;
+
+        const body = ctx.body as Record<string, unknown> | undefined;
+        const password = body?.[field];
+        if (typeof password !== "string") return;
+
+        const message = validatePasswordPolicy(password);
+        if (message) {
+          throw new APIError("BAD_REQUEST", { code: "INVALID_PASSWORD", message });
+        }
+      }),
+    },
+
+    telemetry: { enabled: false },
+  });
+}
+
+type Auth = Awaited<ReturnType<typeof createAuth>>;
+
+export type AuthSession = Auth["$Infer"]["Session"];
+export type AuthUser = AuthSession["user"];
+
+let authPromise: Promise<Auth> | null = null;
+
+/**
+ * Resolve the Better Auth instance lazily, after the shared MongoDB
+ * connection/Db is ready. Concurrent requests reuse the same promise.
+ */
+export function getAuth(): Promise<Auth> {
+  if (!authPromise) {
+    authPromise = createAuth().catch((error: unknown) => {
+      authPromise = null;
+      throw error;
+    });
+  }
+  return authPromise;
+}
+
+let authHandlerPromise: Promise<
+  (req: IncomingMessage, res: ServerResponse) => Promise<void>
+> | null = null;
 
 /** Express/Node handler for every route under `/api/auth/*`. */
-export const authHandler = toNodeHandler(auth);
+export function getAuthHandler(): Promise<
+  (req: IncomingMessage, res: ServerResponse) => Promise<void>
+> {
+  if (!authHandlerPromise) {
+    authHandlerPromise = getAuth()
+      .then((auth) => toNodeHandler(auth))
+      .catch((error: unknown) => {
+        authHandlerPromise = null;
+        throw error;
+      });
+  }
+  return authHandlerPromise;
+}
 
-export type AuthSession = typeof auth.$Infer.Session;
-export type AuthUser = AuthSession["user"];
+/** Ready-to-use handler that awaits Better Auth initialization per request. */
+export async function authHandler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const handler = await getAuthHandler();
+  await handler(req, res);
+}

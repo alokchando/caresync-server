@@ -1,66 +1,112 @@
 import { MongoClient, type Db } from "mongodb";
 import { env } from "../config/env.js";
 
+interface MongoGlobalState {
+  client?: MongoClient;
+  clientPromise?: Promise<MongoClient>;
+  db?: Db;
+  connected: boolean;
+}
+
 /**
- * Native MongoDB client with a single shared connection.
- *
- * The connection is created lazily so the process can boot (and serve
- * `/api/health`) even when the database is temporarily unreachable, and so
- * serverless invocations can reuse a warm connection instead of reconnecting.
+ * The connection state lives on `globalThis` so every warm serverless
+ * invocation (and every copy of this module) shares one MongoClient promise.
+ * This prevents concurrent requests from creating competing connection pools
+ * or reusing a client whose topology has already been closed.
  */
-const client = new MongoClient(env.MONGODB_URI, {
-  maxPoolSize: 10,
-  minPoolSize: 0,
-  serverSelectionTimeoutMS: 5_000,
-  retryWrites: true,
-});
+const globalForMongo = globalThis as typeof globalThis & {
+  __caresyncMongoState?: MongoGlobalState;
+};
 
-let connectPromise: Promise<MongoClient> | null = null;
-let connected = false;
+const state: MongoGlobalState =
+  globalForMongo.__caresyncMongoState ??
+  (globalForMongo.__caresyncMongoState = { connected: false });
 
-export async function connectDb(): Promise<MongoClient> {
-  if (!connectPromise) {
-    connectPromise = client
+function createClient(): MongoClient {
+  return new MongoClient(env.MONGODB_URI, {
+    maxPoolSize: 10,
+    minPoolSize: 0,
+    serverSelectionTimeoutMS: 5_000,
+    retryWrites: true,
+  });
+}
+
+function getOrCreateClient(): MongoClient {
+  if (!state.client) {
+    state.client = createClient();
+  }
+  return state.client;
+}
+
+/** Shared database handle bound to the cached MongoClient. */
+function getDbInstance(): Db {
+  if (!state.db) {
+    state.db = getOrCreateClient().db(env.MONGODB_DB);
+  }
+  return state.db;
+}
+
+/**
+ * Lazily create and connect the single shared client. The promise itself is
+ * cached so concurrent request handlers await the same connection attempt.
+ */
+export function getClientPromise(): Promise<MongoClient> {
+  if (!state.clientPromise) {
+    const client = getOrCreateClient();
+    const promise = client
       .connect()
       .then((instance) => {
-        connected = true;
+        state.client = instance;
+        state.connected = true;
+        state.db = instance.db(env.MONGODB_DB);
         console.log(`[mongo] connected to database "${env.MONGODB_DB}"`);
         return instance;
       })
       .catch((error: unknown) => {
-        connected = false;
-        connectPromise = null;
+        state.connected = false;
+        if (state.clientPromise === promise) {
+          state.clientPromise = undefined;
+        }
+        state.client = undefined;
+        state.db = undefined;
         throw error;
       });
+
+    state.clientPromise = promise;
   }
 
-  return connectPromise;
+  return state.clientPromise;
+}
+
+export function connectDb(): Promise<MongoClient> {
+  return getClientPromise();
 }
 
 export function getClient(): MongoClient {
-  return client;
+  return getOrCreateClient();
 }
 
 export async function getDb(): Promise<Db> {
   await connectDb();
-  return client.db(env.MONGODB_DB);
+  return getDbInstance();
 }
 
 /**
  * Database handle without waiting for a connection.
  *
- * The MongoDB driver connects on first operation, so this is safe to hand to
- * the Better Auth adapter at module load time.
+ * The MongoDB driver connects on first operation, so this remains available
+ * for scripts/tests that only need a handle. Request-time code (including
+ * Better Auth setup) should await `getDb()` instead.
  */
 export function getDbSync(): Db {
-  return client.db(env.MONGODB_DB);
+  return getDbInstance();
 }
 
 /** True when the client can reach the server (runs a `ping`). */
 export async function pingDb(): Promise<boolean> {
   try {
     await connectDb();
-    await client.db(env.MONGODB_DB).command({ ping: 1 });
+    await getDbInstance().command({ ping: 1 });
     return true;
   } catch (error) {
     console.error("[mongo] ping failed:", error instanceof Error ? error.message : error);
@@ -70,12 +116,25 @@ export async function pingDb(): Promise<boolean> {
 
 /** Connection state without touching the network. */
 export function getDbState(): "connected" | "connecting" | "disconnected" {
-  if (connected) return "connected";
-  return connectPromise ? "connecting" : "disconnected";
+  if (state.connected) return "connected";
+  return state.clientPromise ? "connecting" : "disconnected";
 }
 
+/** Close the shared client (CLI scripts and graceful process shutdown only). */
 export async function closeDb(): Promise<void> {
-  await client.close();
-  connectPromise = null;
-  connected = false;
+  const client = state.client;
+  const pending = state.clientPromise;
+
+  state.client = undefined;
+  state.clientPromise = undefined;
+  state.db = undefined;
+  state.connected = false;
+
+  if (client) {
+    await client.close();
+  } else if (pending) {
+    await pending
+      .then((instance) => instance.close())
+      .catch(() => undefined);
+  }
 }
