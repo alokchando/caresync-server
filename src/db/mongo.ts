@@ -1,4 +1,9 @@
-import { MongoClient, type Db } from "mongodb";
+import {
+  MongoClient,
+  MongoClientClosedError,
+  MongoTopologyClosedError,
+  type Db,
+} from "mongodb";
 import { env } from "../config/env.js";
 
 interface MongoGlobalState {
@@ -6,6 +11,8 @@ interface MongoGlobalState {
   clientPromise?: Promise<MongoClient>;
   db?: Db;
   connected: boolean;
+  /** Bumped whenever the cached connection is discarded so dependent caches rebuild. */
+  generation: number;
 }
 
 /**
@@ -20,7 +27,10 @@ const globalForMongo = globalThis as typeof globalThis & {
 
 const state: MongoGlobalState =
   globalForMongo.__caresyncMongoState ??
-  (globalForMongo.__caresyncMongoState = { connected: false });
+  (globalForMongo.__caresyncMongoState = { connected: false, generation: 0 });
+
+// Normalize state created by an earlier module version (e.g. during HMR).
+state.generation ??= 0;
 
 function createClient(): MongoClient {
   return new MongoClient(env.MONGODB_URI, {
@@ -31,7 +41,67 @@ function createClient(): MongoClient {
   });
 }
 
+function isClientClosed(client: MongoClient): boolean {
+  const topology = (client as unknown as { topology?: { isClosed?: () => boolean } }).topology;
+  try {
+    return topology?.isClosed?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+/** True for errors caused by a closed topology/client (including wrapped causes). */
+export function isTopologyClosedError(error: unknown): boolean {
+  if (error instanceof MongoTopologyClosedError || error instanceof MongoClientClosedError) {
+    return true;
+  }
+  if (!error || typeof error !== "object") return false;
+
+  const candidate = error as { name?: unknown; cause?: unknown };
+  if (
+    candidate.name === "MongoTopologyClosedError" ||
+    candidate.name === "MongoClientClosedError"
+  ) {
+    return true;
+  }
+  if (candidate.cause && candidate.cause !== error) {
+    return isTopologyClosedError(candidate.cause);
+  }
+  return false;
+}
+
+/**
+ * Discard the cached client/promise/Db without closing anything. The next
+ * request lazily creates a fresh connection. Never call this from code that
+ * owns the old client; topology-closed errors have already closed it.
+ */
+export function resetDbConnection(): void {
+  state.client = undefined;
+  state.clientPromise = undefined;
+  state.db = undefined;
+  state.connected = false;
+  state.generation = (state.generation ?? 0) + 1;
+}
+
+/**
+ * Reset the cached connection/promise when an operation fails because the
+ * MongoDB topology/client was closed. Returns true when a reset happened.
+ */
+export function resetDbConnectionOnTopologyClosedError(error: unknown): boolean {
+  if (!isTopologyClosedError(error)) return false;
+  resetDbConnection();
+  return true;
+}
+
+/** Monotonic cache version; changes whenever the shared connection is reset. */
+export function getDbGeneration(): number {
+  return state.generation;
+}
+
 function getOrCreateClient(): MongoClient {
+  if (state.client && isClientClosed(state.client)) {
+    resetDbConnection();
+  }
   if (!state.client) {
     state.client = createClient();
   }
@@ -51,6 +121,10 @@ function getDbInstance(): Db {
  * cached so concurrent request handlers await the same connection attempt.
  */
 export function getClientPromise(): Promise<MongoClient> {
+  if (state.client && isClientClosed(state.client)) {
+    resetDbConnection();
+  }
+
   if (!state.clientPromise) {
     const client = getOrCreateClient();
     const promise = client
@@ -65,10 +139,8 @@ export function getClientPromise(): Promise<MongoClient> {
       .catch((error: unknown) => {
         state.connected = false;
         if (state.clientPromise === promise) {
-          state.clientPromise = undefined;
+          resetDbConnection();
         }
-        state.client = undefined;
-        state.db = undefined;
         throw error;
       });
 
@@ -109,6 +181,7 @@ export async function pingDb(): Promise<boolean> {
     await getDbInstance().command({ ping: 1 });
     return true;
   } catch (error) {
+    resetDbConnectionOnTopologyClosedError(error);
     console.error("[mongo] ping failed:", error instanceof Error ? error.message : error);
     return false;
   }
@@ -125,10 +198,7 @@ export async function closeDb(): Promise<void> {
   const client = state.client;
   const pending = state.clientPromise;
 
-  state.client = undefined;
-  state.clientPromise = undefined;
-  state.db = undefined;
-  state.connected = false;
+  resetDbConnection();
 
   if (client) {
     await client.close();

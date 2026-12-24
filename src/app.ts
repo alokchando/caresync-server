@@ -1,6 +1,7 @@
 import cors from "cors";
 import express, { type ErrorRequestHandler, type RequestHandler } from "express";
 import { clientOrigins, env, isProduction } from "./config/env.js";
+import { resetDbConnectionOnTopologyClosedError } from "./db/mongo.js";
 import { authBasePath, getAuthHandler } from "./lib/auth.js";
 import { HttpError } from "./lib/http-error.js";
 import { adminDoctorsRouter } from "./routes/admin-doctors.js";
@@ -106,6 +107,10 @@ const errorHandler: ErrorRequestHandler = (error, _req, res, next) => {
     next(error);
     return;
   }
+
+  // A closed Mongo topology is cached on globalThis; discard it so the next
+  // request reconnects instead of reusing the dead client.
+  resetDbConnectionOnTopologyClosedError(error);
 
   const bodyError = error as { type?: unknown; status?: unknown };
   if (bodyError?.type === "entity.parse.failed") {

@@ -1,5 +1,5 @@
 import { ObjectId, type Db, type Filter, type Sort, type WithId } from "mongodb";
-import { getDb } from "../db/mongo.js";
+import { getDb, resetDbConnectionOnTopologyClosedError } from "../db/mongo.js";
 import { HttpError } from "../lib/http-error.js";
 import type { Role } from "../lib/roles.js";
 import { parseObjectId } from "../lib/users.js";
@@ -270,7 +270,9 @@ export async function createAppointment(
     // stuck as booked. Best-effort: the original error is more important.
     await slots
       .updateOne({ _id: slot._id, isBooked: true }, { $set: { isBooked: false, updatedAt: new Date() } })
-      .catch(() => {});
+      .catch((rollbackError: unknown) => {
+        resetDbConnectionOnTopologyClosedError(rollbackError);
+      });
     if (isDuplicateKeyError(error)) throw appointmentConflict(slot.date);
     throw error;
   }

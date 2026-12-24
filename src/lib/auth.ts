@@ -5,7 +5,7 @@ import { toNodeHandler } from "better-auth/node";
 import { bearer, jwt } from "better-auth/plugins";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { env, isProduction } from "../config/env.js";
-import { getClient, getDb } from "../db/mongo.js";
+import { getClient, getDb, getDbGeneration } from "../db/mongo.js";
 import {
   PASSWORD_MAX_LENGTH,
   PASSWORD_MIN_LENGTH,
@@ -168,39 +168,49 @@ type Auth = Awaited<ReturnType<typeof createAuth>>;
 export type AuthSession = Auth["$Infer"]["Session"];
 export type AuthUser = AuthSession["user"];
 
-let authPromise: Promise<Auth> | null = null;
+let authCache: { generation: number; promise: Promise<Auth> } | null = null;
 
 /**
  * Resolve the Better Auth instance lazily, after the shared MongoDB
- * connection/Db is ready. Concurrent requests reuse the same promise.
+ * connection/Db is ready. Concurrent requests reuse the same promise, and it
+ * is rebuilt whenever the shared Mongo connection is reset.
  */
 export function getAuth(): Promise<Auth> {
-  if (!authPromise) {
-    authPromise = createAuth().catch((error: unknown) => {
-      authPromise = null;
+  const generation = getDbGeneration();
+  if (!authCache || authCache.generation !== generation) {
+    const promise = createAuth().catch((error: unknown) => {
+      if (authCache?.promise === promise) {
+        authCache = null;
+      }
       throw error;
     });
+    authCache = { generation, promise };
   }
-  return authPromise;
+  return authCache.promise;
 }
 
-let authHandlerPromise: Promise<
-  (req: IncomingMessage, res: ServerResponse) => Promise<void>
-> | null = null;
+let authHandlerCache: {
+  generation: number;
+  promise: Promise<(req: IncomingMessage, res: ServerResponse) => Promise<void>>;
+} | null = null;
 
 /** Express/Node handler for every route under `/api/auth/*`. */
 export function getAuthHandler(): Promise<
   (req: IncomingMessage, res: ServerResponse) => Promise<void>
 > {
-  if (!authHandlerPromise) {
-    authHandlerPromise = getAuth()
+  const generation = getDbGeneration();
+  if (!authHandlerCache || authHandlerCache.generation !== generation) {
+    const promise = getAuth()
       .then((auth) => toNodeHandler(auth))
       .catch((error: unknown) => {
-        authHandlerPromise = null;
+        if (authHandlerCache?.promise === promise) {
+          authHandlerCache = null;
+        }
         throw error;
       });
+    authHandlerCache = { generation, promise };
   }
-  return authHandlerPromise;
+  return authHandlerCache.promise;
 }
 
 /** Ready-to-use handler that awaits Better Auth initialization per request. */

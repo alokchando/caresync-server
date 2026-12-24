@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { ObjectId, type Db, type Filter, type Sort, type WithId } from "mongodb";
 import type Stripe from "stripe";
-import { getDb } from "../db/mongo.js";
+import { getDb, resetDbConnectionOnTopologyClosedError } from "../db/mongo.js";
 import { HttpError } from "../lib/http-error.js";
 import type { Role } from "../lib/roles.js";
 import {
@@ -456,6 +456,7 @@ async function recordAudit(
       createdAt: context.createdAt ?? new Date(),
     });
   } catch (error) {
+    resetDbConnectionOnTopologyClosedError(error);
     console.error(
       "[payments] failed to write audit entry:",
       error instanceof Error ? error.message : error,
@@ -916,6 +917,7 @@ async function releaseStripeEvent(eventId: string): Promise<void> {
       .collection<StripeWebhookEventDocument>(STRIPE_WEBHOOK_EVENTS_COLLECTION)
       .deleteOne({ _id: eventId });
   } catch (error) {
+    resetDbConnectionOnTopologyClosedError(error);
     console.error(
       "[payments] failed to release Stripe event claim:",
       error instanceof Error ? error.message : error,

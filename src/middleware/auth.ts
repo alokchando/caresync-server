@@ -1,6 +1,7 @@
 import { fromNodeHeaders } from "better-auth/node";
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 import { getAuth, type AuthSession } from "../lib/auth.js";
+import { resetDbConnectionOnTopologyClosedError } from "../db/mongo.js";
 import type { Role } from "../lib/roles.js";
 import { findUserById, toPublicUser, type PublicUser } from "../lib/users.js";
 
@@ -46,7 +47,8 @@ async function authenticateJwt(token: string): Promise<RequestAuth | null> {
     // users lose access before the token expires.
     const user = await findUserById(userId);
     return user ? { user, method: "jwt" } : null;
-  } catch {
+  } catch (error) {
+    resetDbConnectionOnTopologyClosedError(error);
     return null;
   }
 }
